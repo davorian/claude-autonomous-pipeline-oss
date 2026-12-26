@@ -1,0 +1,4847 @@
+#!/bin/bash
+# auto_claude — Reusable autonomous feature pipeline
+#
+# A generic pipeline engine that sources project-specific configuration
+# from .auto_claude.conf in the project root. All infrastructure (logging,
+# Claude invocation, structured state, test-fix loop, phase sequencing)
+# lives here. Project-specific content (test commands, review criteria,
+# prompt fragments) lives in the conf.
+#
+# Usage: auto_claude <path-to-spec.md>
+#
+# Requires: .auto_claude.conf in the git root with at least one test_suite_*() function.
+#
+# Architecture: The pipeline splits into two blocks at a configurable seam:
+#
+#   Authoring block (plan → implement → test_fix → ci_checks):
+#     Single Claude conversation via --continue. Full context for accurate
+#     implementation and debugging. ci_checks auto-fixes formatting/lint and
+#     sends type errors to Claude while it still has full context.
+#
+#   Quality block (skill_chain → loc_enforcement → fresh_review → doc_update → final):
+#     Each phase gets a fresh Claude session with a tailored context pack
+#     assembled from structured state. Sequential — each feeds into the next.
+#
+# Structured state (.auto_claude_state.json) replaces the old checkpoint,
+# transcript, and baseline files with a single inspectable JSON file.
+
+set -Eeuo pipefail
+trap 'rc=$?; log ERROR "Pipeline failed at line $LINENO (exit $rc)"; exit 1' ERR
+
+# Force CI mode so test runners (vitest, jest, etc.) run non-interactively.
+# Without this, vitest detects the TTY and enters watch mode, hanging the pipeline.
+export CI=true
+
+# Ctrl+C should kill the whole process tree, not hang inside a subshell.
+# Without this, claude running inside a subshell swallows SIGINT and the user
+# has to close the terminal window to escape.
+# NOTE: These traps are replaced by _acquire_lock() with lock-aware versions.
+# They exist here only for the pre-lock startup phase.
+trap 'echo ""; log WARN "Interrupted by user"; kill 0 2>/dev/null; exit 130' INT TERM
+
+# Verify jq is available (used for JSON parsing of claude output and state file)
+if ! command -v jq &>/dev/null; then
+  echo "ERROR: jq is required but not found. Install with: brew install jq" >&2
+  exit 1
+fi
+
+# ─── Configuration Defaults ──────────────────────────────────────────────────
+# All overridable in .auto_claude.conf
+
+MAX_TEST_ITERATIONS=5
+MAX_REFACTOR_ROUNDS=10
+MAX_LOC=300
+MAX_CI_ITERATIONS=3
+SUITE_IDLE_TIMEOUT=120  # seconds of no new output before killing a suite; 0 = no timeout
+PHASES=(plan decisions test_intent vacuousness_pass_1 pattern_baseline implement test_fix vacuousness_pass_2_semantic vacuousness_pass_2_coverage ci_checks impact skill_chain loc_enforcement fresh_review doc_update final)
+
+# Tiered escalation thresholds. Each value is the iteration where a new tier begins.
+# Tier 1 (tactical):  iterations 1 to TIER_2_AT-1
+# Tier 2 (re-anchor): iterations TIER_2_AT to TIER_3_AT-1
+# Tier 3 (consult):   iteration TIER_3_AT (generates alternatives)
+# Tier 4 (human):     iteration TIER_4_AT (presents alternatives, pauses)
+TIER_2_AT=3
+TIER_3_AT=4
+TIER_4_AT=5
+ESCALATION_ENABLED=true  # Set false to use flat loop (backward compat)
+
+# TDD — write tests before implementation
+TDD_LAYERS="unit,integration"  # test layers to write: unit,integration,component,e2e
+TDD_ENABLED=true               # set false to skip test_intent and use old behaviour
+
+# Pattern conformance — derive patterns from adjacent code and check implementation
+PATTERN_CONFORMANCE=true  # set false to skip pattern baseline + conformance review
+
+# The last phase in the authoring block. Extraction happens after this phase
+# and all subsequent phases get fresh sessions with structured context packs.
+SEAM_AFTER="ci_checks"
+
+# Prompt fragment variables — injected into generic phase prompts.
+# Set these in .auto_claude.conf to add project-specific context.
+PLAN_CONTEXT=""
+REVIEW_EXTRAS=""
+SECURITY_EXTRAS=""
+FRESH_REVIEW_PREAMBLE=""
+FRESH_REVIEW_EXTRAS=""
+DOC_UPDATE_CONTEXT=""
+
+# File glob patterns — overridable in .auto_claude.conf.
+# TEST_FILE_GLOBS: patterns for test files (used by test audit to detect test changes).
+# SOURCE_FILE_GLOBS: patterns for source files (used by LOC enforcement to find long files).
+TEST_FILE_GLOBS=("*.test.ts" "*.test.tsx" "*.spec.ts" "*.spec.tsx" "*.test.js" "*.spec.js" "*.test.ex" "*.test.exs" "*_test.go" "*_test.rb" "test_*.py" "*_test.py")
+SOURCE_FILE_GLOBS=("*.ts" "*.tsx" "*.js" "*.jsx" "*.py" "*.go" "*.rs" "*.rb" "*.ex" "*.exs" "*.kt" "*.swift")
+
+# Explainability phase configuration — all overridable in .auto_claude.conf
+EXPLAIN_PHASES=true           # Master switch — set false to disable all explainability
+DECISIONS_REVIEW=false        # Pause after decisions manifest for human review
+COVERAGE_GATE=false           # Pause if high-severity coverage gaps found
+ARTIFACTS_DIR=""              # Override auto-detection of recovery artifacts. Empty = auto-detect.
+
+# Opinionated mode — injects architectural standards into phase prompts.
+# Settable in .auto_claude.conf or overridden per-run via --opinionated CLI flag.
+# When true, phases defer to existing codebase patterns, apply discriminated
+# unions over optional fields, use ports/adapters at natural seams, and default
+# to the simpler of two options unless explicitly instructed otherwise.
+OPINIONATED=false
+
+# Vacuousness gate (CAP-VG-001) — see docs/vacuousness_taxonomy.md.
+# Pass 1 (TDD-ordering, cheap) is always on; Pass 2 (semantic + coverage
+# mutation) is opt-in via --rigorous because mutation testing is O(N×M).
+RIGOROUS=0                            # opt-in to Pass 2 (Gates 2 + 3)
+SKIP_VACUOUSNESS_GATE=0               # bypass both passes entirely
+AUTO_REWRITE_VACUOUS=0                # rewrite-on-failure path inside the gate
+VACUOUSNESS_FORMAT="human"            # "human" or "json" — JSON for CI / skill
+VACUOUSNESS_RETRY_LIMIT=2             # auto-rewrite retry cap
+VACUOUSNESS_TAXONOMY_PATH=""          # override docs/vacuousness_taxonomy.md path
+EXPECTED_SURVIVORS=""                 # newline-separated file:line:category list of known-equivalent mutants
+COVERAGE_COMMAND=""                   # fallback coverage command (auto-detected if empty)
+SYNTAX_CHECK_COMMAND=""               # syntax/parse check for mutants (e.g. "mix compile --no-deps-check"); empty = skip
+VACUOUSNESS_ONLY=0                    # set by --vacuousness-only CLI flag
+
+# ─── Auto-detect Project Root ────────────────────────────────────────────────
+# Tries git first (works from any subdirectory, handles symlinks). If not in a
+# git repo, walks up from pwd looking for .auto_claude.conf — because that file
+# must exist for the pipeline to run, it doubles as a reliable project marker.
+
+HAS_GIT=false
+if PROJECT_ROOT="$(git rev-parse --show-toplevel 2>/dev/null)"; then
+  HAS_GIT=true
+else
+  # Walk up from pwd looking for .auto_claude.conf
+  _dir="$(pwd)"
+  while [ "$_dir" != "/" ]; do
+    if [ -f "${_dir}/.auto_claude.conf" ]; then
+      PROJECT_ROOT="$_dir"
+      break
+    fi
+    _dir="$(dirname "$_dir")"
+  done
+  unset _dir
+
+  if [ -z "${PROJECT_ROOT:-}" ]; then
+    echo "ERROR: Could not detect project root." >&2
+    echo "Either run from inside a git repo, or ensure .auto_claude.conf exists in an ancestor directory." >&2
+    exit 1
+  fi
+fi
+PROJECT_NAME="$(basename "$PROJECT_ROOT")"
+
+# ─── Arguments ───────────────────────────────────────────────────────────────
+
+_CLI_OPINIONATED=false
+_CLI_SKIP_PHASES=""
+_CLI_ONLY_PHASE=""
+_CLI_RIGOROUS=false
+_CLI_SKIP_VACUOUSNESS=false
+_CLI_AUTO_REWRITE_VACUOUS=false
+_CLI_VACUOUSNESS_FORMAT=""
+_CLI_VACUOUSNESS_ONLY=false
+_CLI_VAC_FILES=""
+_CLI_VAC_DIFF=""
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --opinionated) _CLI_OPINIONATED=true; shift ;;
+    --skip) _CLI_SKIP_PHASES="${_CLI_SKIP_PHASES:+${_CLI_SKIP_PHASES},}${2:?--skip requires a phase name}"; shift 2 ;;
+    --only) _CLI_ONLY_PHASE="${2:?--only requires a phase name}"; shift 2 ;;
+    --rigorous) _CLI_RIGOROUS=true; shift ;;
+    --skip-vacuousness-gate) _CLI_SKIP_VACUOUSNESS=true; shift ;;
+    --auto-rewrite-vacuous) _CLI_AUTO_REWRITE_VACUOUS=true; shift ;;
+    --vacuousness-format) _CLI_VACUOUSNESS_FORMAT="${2:?--vacuousness-format requires json|human}"; shift 2 ;;
+    --vacuousness-only) _CLI_VACUOUSNESS_ONLY=true; shift ;;
+    --files) _CLI_VAC_FILES="${2:?--files requires a comma- or newline-separated list}"; shift 2 ;;
+    --diff) _CLI_VAC_DIFF="${2:?--diff requires a git ref}"; shift 2 ;;
+    --) shift; break ;;
+    -*) echo "ERROR: Unknown flag: $1" >&2; echo "Usage: auto_claude [--opinionated] [--rigorous] [--skip-vacuousness-gate] [--auto-rewrite-vacuous] [--vacuousness-format json|human] [--vacuousness-only [--files <list> | --diff <ref>]] [--skip <phase>]... [--only <phase>] [<path-to-spec.md>]" >&2; exit 1 ;;
+    *) break ;;
+  esac
+done
+
+# In --vacuousness-only mode there is no spec file — the gate runs against
+# the file list passed via --files / --diff (or against an existing state).
+if [ "$_CLI_VACUOUSNESS_ONLY" = true ]; then
+  SPEC_FILE="${1:-}"
+else
+  SPEC_FILE="${1:?Usage: auto_claude [--opinionated] [--rigorous] [--skip-vacuousness-gate] [--auto-rewrite-vacuous] [--vacuousness-format json|human] [--skip <phase>]... [--only <phase>] <path-to-spec.md>}"
+fi
+# Resolve to absolute path so cd's in test suites do not break the reference
+if [ -n "$SPEC_FILE" ] && [[ "$SPEC_FILE" != /* ]]; then
+  SPEC_FILE="$(pwd)/$SPEC_FILE"
+fi
+
+# ─── Runtime Paths ───────────────────────────────────────────────────────────
+
+LOG_FILE="${PROJECT_ROOT}/.auto_claude_$(date +%Y%m%d_%H%M%S).log"
+STATE_FILE="${PROJECT_ROOT}/.auto_claude_state.json"
+BASELINE_FILE="${PROJECT_ROOT}/.auto_claude_baseline"
+LOCK_FILE="${PROJECT_ROOT}/.auto_claude.lock"
+EXPLAIN_DIR="${PROJECT_ROOT}/.auto_claude_explain"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+
+# ─── Concurrency Guard ─────────────────────────────────────────────────────
+# Only one auto_claude instance may run per project. A second instance on the
+# same repo would corrupt the shared state file and collide on --continue.
+# Uses mkdir (atomic on all filesystems) instead of flock (not on macOS).
+
+_acquire_lock() {
+  if mkdir "$LOCK_FILE" 2>/dev/null; then
+    # Write PID so stale locks can be diagnosed
+    echo "$$" > "$LOCK_FILE/pid"
+    # Clean up lock on any exit (normal, error, signal)
+    trap 'rc=$?; _release_lock; log ERROR "Pipeline failed at line $LINENO (exit $rc)"; exit 1' ERR
+    trap '_release_lock; echo ""; log WARN "Interrupted by user"; kill 0 2>/dev/null; exit 130' INT TERM
+    trap '_release_lock' EXIT
+    return 0
+  fi
+
+  # Lock exists — check if the holding process is still alive
+  local holder_pid=""
+  if [ -f "$LOCK_FILE/pid" ]; then
+    holder_pid=$(<"$LOCK_FILE/pid")
+  fi
+
+  if [ -n "$holder_pid" ] && kill -0 "$holder_pid" 2>/dev/null; then
+    echo "ERROR: Another auto_claude is running (PID $holder_pid)." >&2
+    echo "       If this is stale, remove: rm -rf $LOCK_FILE" >&2
+    exit 1
+  else
+    echo "WARN: Removing stale lock from dead process (PID ${holder_pid:-unknown})." >&2
+    rm -rf "$LOCK_FILE"
+    # Retry once
+    _acquire_lock
+  fi
+}
+
+_release_lock() {
+  rm -rf "$LOCK_FILE" 2>/dev/null || true
+}
+
+# ─── Pipeline State ──────────────────────────────────────────────────────────
+
+CURRENT_SESSION_ID=""
+RESUME_SESSION_ID=""
+BASELINE_COMMIT=""
+CURRENT_PHASE_NAME=""
+LAST_RESPONSE_TEXT=""
+
+# Prompt suffix to prevent Claude from asking questions mid-pipeline
+NO_QUESTIONS="Do not ask questions. Make reasonable decisions based on the spec, governance docs, and codebase context. If truly ambiguous, choose the simpler option and note your assumption."
+
+# Test suite results — populated by _run_all_suites
+LAST_PASSED_SUITES=""
+LAST_FAILED_SUITES=""
+LAST_TEST_OUTPUT=""
+
+# Track whether we've passed the authoring/quality seam
+_PAST_SEAM=false
+
+# ─── Helpers ─────────────────────────────────────────────────────────────────
+
+log() {
+  local level="$1"
+  shift
+  local msg="$*"
+  local timestamp
+  timestamp="$(date '+%Y-%m-%d %H:%M:%S')"
+
+  case "$level" in
+    INFO)  printf "\033[0;34m[%s INFO]\033[0m %s\n" "$timestamp" "$msg" ;;
+    OK)    printf "\033[0;32m[%s OK]\033[0m %s\n" "$timestamp" "$msg" ;;
+    WARN)  printf "\033[0;33m[%s WARN]\033[0m %s\n" "$timestamp" "$msg" ;;
+    ERROR) printf "\033[0;31m[%s ERROR]\033[0m %s\n" "$timestamp" "$msg" ;;
+    *)     printf "[%s] %s\n" "$timestamp" "$msg" ;;
+  esac
+
+  printf "[%s %s] %s\n" "$timestamp" "$level" "$msg" >> "$LOG_FILE"
+}
+
+# Thin convenience aliases used by phases that want a callable a test harness
+# can override directly. They forward to log() in production.
+warn() {
+  log WARN "$*"
+}
+err() {
+  log ERROR "$*"
+}
+
+# ─── Artifact Detection & Access ─────────────────────────────────────────────
+# Recovery artifacts enrich explainability but are never required.
+# ARTIFACTS_DIR can be set in .auto_claude.conf to override auto-detection.
+
+HAS_ARTIFACTS=false  # set by _detect_artifacts at startup
+
+_detect_artifacts() {
+  if [ "${EXPLAIN_PHASES:-true}" != "true" ]; then
+    HAS_ARTIFACTS=false
+    ARTIFACTS_DIR=""
+    log INFO "Explainability phases disabled (EXPLAIN_PHASES=false)"
+    return
+  fi
+
+  # Explicit config takes precedence
+  if [ -n "${ARTIFACTS_DIR:-}" ] && [ -d "$ARTIFACTS_DIR" ]; then
+    HAS_ARTIFACTS=true
+    log INFO "Artifacts directory: $ARTIFACTS_DIR"
+    return
+  fi
+
+  # Auto-detect: check project root, then parent directory (monorepo layout)
+  for candidate in \
+    "$PROJECT_ROOT/.recovery_artifacts" \
+    "$(dirname "$PROJECT_ROOT")/.recovery_artifacts"; do
+    if [ -d "$candidate" ] && [ -f "$candidate/system_graph.json" ]; then
+      ARTIFACTS_DIR="$candidate"
+      HAS_ARTIFACTS=true
+      log INFO "Auto-detected artifacts: $ARTIFACTS_DIR"
+      return
+    fi
+  done
+
+  HAS_ARTIFACTS=false
+  ARTIFACTS_DIR=""
+  log INFO "No recovery artifacts found — explainability phases will use LLM-only mode"
+}
+
+_read_artifact() {
+  local name="$1"
+  local file="$ARTIFACTS_DIR/${name}.json"
+
+  if [ ! -f "$file" ]; then
+    log DEBUG "Artifact not found: $name (skipping)"
+    echo ""
+    return
+  fi
+
+  if ! jq '.' "$file" >/dev/null 2>&1; then
+    log WARN "Artifact malformed: $name (skipping)"
+    echo ""
+    return
+  fi
+
+  cat "$file"
+}
+
+_ensure_explain_dir() {
+  mkdir -p "$EXPLAIN_DIR"
+}
+
+# ─── Vacuousness Gate (CAP-VG-001) helpers ───────────────────────────────────
+
+# Load the mutation taxonomy markdown for inclusion in mutation-listing prompts.
+# Caches the contents in a tmp file keyed by source-path cksum, so subsequent
+# calls (even from different subshells) get the same content even if the
+# underlying file changes mid-run. Falls back to a minimal summary + warning
+# when the file is missing rather than hard-failing — the gate can degrade
+# gracefully.
+_load_vacuousness_taxonomy() {
+  local path="${VACUOUSNESS_TAXONOMY_PATH:-}"
+  if [ -z "$path" ]; then
+    path="${PROJECT_ROOT:-.}/docs/vacuousness_taxonomy.md"
+  fi
+
+  local cache_key cache_file
+  cache_key=$(printf '%s' "$path" | cksum | awk '{print $1}')
+  cache_file="${TMPDIR:-/tmp}/auto_claude.taxonomy_cache.${cache_key}"
+
+  if [ -f "$cache_file" ]; then
+    cat "$cache_file"
+    return 0
+  fi
+
+  if [ ! -f "$path" ]; then
+    log WARN "Vacuousness taxonomy file missing at ${path} — using minimal fallback prompt"
+    {
+      printf '# Mutation taxonomy (fallback)\n'
+      printf 'Categories: no_op_body, drop_side_effect, drop_filter, swap_query_subject, swap_column, invert_boolean, skip_iteration, constant_return.\n'
+      printf 'Output JSON array of {category, file, line, original, mutated, provenance, applies_to_lang}, sorted by file then line.\n'
+    } | tee "$cache_file"
+    return 0
+  fi
+
+  cp "$path" "$cache_file" 2>/dev/null || true
+  cat "$cache_file" 2>/dev/null || cat "$path"
+}
+
+# Atomic apply-then-restore of a mutated source file.
+#
+# Args: <target_path> <mutated_source_path> <callback_function> [provenance...]
+#
+# Saves the original to a sibling .vacuous.bak file, copies the mutated
+# content over the target, runs the callback (which is expected to invoke
+# the test suite), then restores the original via mv. A trap on RETURN/EXIT
+# guarantees restore even if the callback crashes.
+#
+# Returns the callback's exit code so the caller can classify killed
+# (non-zero — tests failed under the mutant) vs survived (zero — tests
+# still passed). Provenance args after $3 are ignored by this primitive
+# but accepted so callers can pass file:line strings the test stubs
+# pattern-match on.
+_vacuous_apply_mutant() {
+  local target="$1"
+  local mutated="$2"
+  local callback="$3"
+  # remaining args are provenance / scoping hints — ignored here but kept
+  # in $* so test stubs can match on them.
+
+  if [ ! -f "$target" ] || [ ! -f "$mutated" ]; then
+    log WARN "_vacuous_apply_mutant: target or mutated file missing (target=$target mutated=$mutated)"
+    return 2
+  fi
+
+  local backup="${target}.vacuous.bak"
+  cp "$target" "$backup" || return 2
+
+  # Restore on any exit path. Re-set the trap on RETURN so nested calls
+  # don't leave a stale handler. (Bash 3.2 supports trap RETURN inside
+  # functions when set -E is in effect, which it is at top of file.)
+  _restore_target() {
+    if [ -f "$backup" ]; then
+      mv "$backup" "$target" 2>/dev/null || true
+    fi
+  }
+  trap '_restore_target' RETURN
+
+  cp "$mutated" "$target" || { _restore_target; trap - RETURN; return 2; }
+
+  local rc=0
+  "$callback" || rc=$?
+
+  _restore_target
+  trap - RETURN
+  return "$rc"
+}
+
+# Parse JSON from LAST_RESPONSE_TEXT. Three-tier extraction:
+#   1. Raw parse — response is pure JSON
+#   2. Markdown fence — JSON wrapped in ```json ... ```
+#   3. Brace extraction — JSON embedded in prose (e.g. "Here's the manifest:\n{...}")
+# Echoes the parsed JSON on success, empty string on failure.
+_extract_json_from_response() {
+  local parsed=""
+  # Tier 1: raw JSON
+  if parsed=$(echo "$LAST_RESPONSE_TEXT" | jq '.' 2>/dev/null); then
+    echo "$parsed"
+    return 0
+  fi
+
+  # Tier 2: markdown fence extraction
+  local extracted
+  extracted=$(echo "$LAST_RESPONSE_TEXT" | sed -n '/^```\(json\)\{0,1\}$/,/^```$/p' | sed '1d;$d')
+  if [ -n "$extracted" ] && parsed=$(echo "$extracted" | jq '.' 2>/dev/null); then
+    echo "$parsed"
+    return 0
+  fi
+
+  # Tier 3: find first { and last } — handles prose before/after JSON
+  # tr -cd '0-9' sanitises against multi-line or garbled grep output that
+  # would otherwise trip the numeric `-le` test; the 2>/dev/null on the
+  # comparison silences any residual "integer expression expected" noise.
+  local first_brace last_brace
+  first_brace=$(echo "$LAST_RESPONSE_TEXT" | grep -n '{' | head -1 | cut -d: -f1 | tr -cd '0-9')
+  last_brace=$(echo "$LAST_RESPONSE_TEXT" | grep -n '}' | tail -1 | cut -d: -f1 | tr -cd '0-9')
+  if [ -n "$first_brace" ] && [ -n "$last_brace" ] && [ "$first_brace" -le "$last_brace" ] 2>/dev/null; then
+    extracted=$(echo "$LAST_RESPONSE_TEXT" | sed -n "${first_brace},${last_brace}p")
+    if [ -n "$extracted" ] && parsed=$(echo "$extracted" | jq '.' 2>/dev/null); then
+      echo "$parsed"
+      return 0
+    fi
+  fi
+
+  echo ""
+  return 1
+}
+
+_filter_artifacts_for_spec() {
+  [ "$HAS_ARTIFACTS" != true ] && return
+
+  # Extract entity/table names from spec and plan (deterministic regex)
+  local spec_entities=""
+  if [ -f "$SPEC_FILE" ]; then
+    spec_entities=$(grep -oiE '\b[a-z][a-z_]*[a-z]\b' "$SPEC_FILE" \
+      | grep -iE '(table|view|_[a-z]+s(_|$))' \
+      | sort -u || true)
+  fi
+
+  # Also include table names from FROM/JOIN/INTO clauses in plan output
+  if [ -f "$SPEC_FILE" ]; then
+    local sql_entities
+    sql_entities=$(grep -oiE '(FROM|JOIN|INTO|UPDATE)\s+"?([a-z][a-z_]*)"?' "$SPEC_FILE" \
+      | grep -oiE '[a-z][a-z_]+$' | sort -u || true)
+    if [ -n "$sql_entities" ]; then
+      spec_entities=$(printf '%s\n%s' "$spec_entities" "$sql_entities" | sort -u)
+    fi
+  fi
+
+  [ -z "$spec_entities" ] && return
+
+  local output=""
+
+  # Data ownership excerpts for relevant entities
+  local data_ownership
+  data_ownership=$(_read_artifact "data_ownership")
+  if [ -n "$data_ownership" ]; then
+    local filtered
+    filtered=$(echo "$data_ownership" | python3 -c "
+import json, sys
+data = json.load(sys.stdin)
+names = [n.strip().lower() for n in sys.argv[1].split('\n') if n.strip()]
+matched = [e for e in data.get('entities', []) if e.get('name','').lower() in names]
+if matched: print(json.dumps(matched, indent=2))
+" "$spec_entities" 2>/dev/null || echo "")
+    if [ -n "$filtered" ] && [ "$filtered" != "[]" ]; then
+      output+="### Data Ownership (relevant entities)
+\`\`\`json
+${filtered}
+\`\`\`
+
+"
+    fi
+  fi
+
+  # Invariants for relevant entities
+  local invariants
+  invariants=$(_read_artifact "invariants")
+  if [ -n "$invariants" ]; then
+    local filtered
+    filtered=$(echo "$invariants" | python3 -c "
+import json, sys
+data = json.load(sys.stdin)
+names = [n.strip().lower() for n in sys.argv[1].split('\n') if n.strip()]
+matched = [i for i in data.get('invariants', []) if any(n in i.get('description','').lower() for n in names)]
+if matched: print(json.dumps(matched[:10], indent=2))
+" "$spec_entities" 2>/dev/null || echo "")
+    if [ -n "$filtered" ] && [ "$filtered" != "[]" ]; then
+      output+="### Invariants (relevant)
+\`\`\`json
+${filtered}
+\`\`\`
+
+"
+    fi
+  fi
+
+  # Event contracts for relevant entities
+  local events
+  events=$(_read_artifact "event_contracts")
+  if [ -n "$events" ]; then
+    local filtered
+    filtered=$(echo "$events" | python3 -c "
+import json, sys
+data = json.load(sys.stdin)
+names = [n.strip().lower() for n in sys.argv[1].split('\n') if n.strip()]
+matched = [e for e in data.get('events', []) if any(n in e.get('name','').lower() for n in names)]
+if matched: print(json.dumps(matched[:10], indent=2))
+" "$spec_entities" 2>/dev/null || echo "")
+    if [ -n "$filtered" ] && [ "$filtered" != "[]" ]; then
+      output+="### Event Contracts (relevant)
+\`\`\`json
+${filtered}
+\`\`\`
+
+"
+    fi
+  fi
+
+  echo "$output"
+}
+
+# ─── Progress Spinner ────────────────────────────────────────────────────────
+# Shows elapsed time while Claude is working. Only displays when stdout is a
+# terminal. Killed automatically by the INT trap or by the caller.
+
+_show_progress() {
+  [ ! -t 1 ] && return
+  local msg="$1"
+  local start=$SECONDS
+  while true; do
+    local elapsed=$((SECONDS - start))
+    local mins=$((elapsed / 60))
+    local secs=$((elapsed % 60))
+    printf "\r\033[0;36m⏳ %s [%d:%02d]\033[0m" "$msg" "$mins" "$secs"
+    sleep 1
+  done
+}
+
+# ─── Structured State File ───────────────────────────────────────────────────
+#
+# Single JSON file that replaces the old checkpoint, transcript, and baseline
+# files. Two sections with different reliability guarantees:
+#
+#   deterministic — engine-populated from git and test runners. Always accurate.
+#   semantic      — Claude-populated via extraction call at the seam. Richer but lossy.
+#
+# State is updated after every phase. Quality phases read it via context packs.
+
+_init_state() {
+  local now
+  now=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+
+  jq -n \
+    --arg spec "$SPEC_FILE" \
+    --arg root "$PROJECT_ROOT" \
+    --arg name "$PROJECT_NAME" \
+    --arg baseline "${BASELINE_COMMIT:-}" \
+    --arg started "$now" \
+    '{
+      schema_version: 1,
+      run: {
+        spec_file: $spec,
+        project_root: $root,
+        project_name: $name,
+        baseline_commit: $baseline,
+        started_at: $started,
+        status: "running"
+      },
+      phases: {},
+      deterministic: {
+        files_changed: [],
+        files_created: [],
+        test_results: {
+          final_status: "pending",
+          iterations_needed: 0,
+          suites: {}
+        },
+        loc_status: {
+          over_limit: [],
+          max_observed: 0
+        },
+        ci_checks_results: {
+          checks_discovered: [],
+          final_status: "pending",
+          iterations_needed: 0,
+          auto_fixed: [],
+          claude_fixed: []
+        },
+        approach_journal: [],
+        escalation: {
+          alternatives: [],
+          diagnosis: null,
+          chosen: null,
+          tier_reached: 0
+        },
+        tdd_status: null
+      },
+      semantic: {
+        plan_intent: null,
+        plan_checklist: [],
+        governance_ids: [],
+        implementation_summary: null,
+        key_decisions: [],
+        test_fix_summary: null,
+        completed_quality_phases: [],
+        skill_chain_findings: null,
+        review_findings: null,
+        doc_update_summary: null,
+        test_audit: null,
+        intent_map: null,
+        decisions_manifest: null,
+        pattern_baseline: null,
+        conformance_findings: null
+      }
+    }' > "$STATE_FILE"
+
+  log INFO "State file initialized: $STATE_FILE"
+}
+
+# ─── Ownership Manifest ─────────────────────────────────────────────────────
+#
+# When running inside a worktree fork (worktree_auto_claude), an ownership
+# manifest maps this run to the files it owns, may read, and must not touch.
+# In standalone mode (no manifest or no env var), all are empty — no enforcement.
+
+OWNERSHIP_OWNS=""
+OWNERSHIP_READS=""
+OWNERSHIP_MUST_NOT_TOUCH=""
+
+_load_ownership_manifest() {
+  local manifest="${PROJECT_ROOT}/.auto_claude_ownership.json"
+  if [ ! -f "$manifest" ]; then
+    return 0
+  fi
+
+  local run_name="${AUTO_CLAUDE_RUN_NAME:-}"
+  if [ -z "$run_name" ]; then
+    log INFO "Ownership manifest found but AUTO_CLAUDE_RUN_NAME not set — standalone mode"
+    return 0
+  fi
+
+  local entry
+  entry=$(jq -r --arg name "$run_name" '.runs[$name] // empty' "$manifest" 2>/dev/null)
+  if [ -z "$entry" ]; then
+    log WARN "Ownership manifest has no entry for run '${run_name}'"
+    return 0
+  fi
+
+  OWNERSHIP_OWNS=$(echo "$entry" | jq -r '(.owns // [])[]' 2>/dev/null) || true
+  OWNERSHIP_READS=$(echo "$entry" | jq -r '(.reads // [])[]' 2>/dev/null) || true
+  OWNERSHIP_MUST_NOT_TOUCH=$(echo "$entry" | jq -r '(.must_not_touch // [])[]' 2>/dev/null) || true
+
+  local own_count read_count fence_count
+  own_count=$(echo "$OWNERSHIP_OWNS" | grep -c . 2>/dev/null || echo 0)
+  read_count=$(echo "$OWNERSHIP_READS" | grep -c . 2>/dev/null || echo 0)
+  fence_count=$(echo "$OWNERSHIP_MUST_NOT_TOUCH" | grep -c . 2>/dev/null || echo 0)
+  log INFO "Ownership loaded: ${own_count} owned, ${read_count} read-only, ${fence_count} fenced"
+}
+
+_build_ownership_context() {
+  if [ -z "$OWNERSHIP_OWNS" ] && [ -z "$OWNERSHIP_READS" ] && [ -z "$OWNERSHIP_MUST_NOT_TOUCH" ]; then
+    return 0
+  fi
+
+  local owns_list reads_list fence_list
+  owns_list=$(echo "$OWNERSHIP_OWNS" | sed '/^$/d' | sed 's/^/  - /') || true
+  reads_list=$(echo "$OWNERSHIP_READS" | sed '/^$/d' | sed 's/^/  - /') || true
+  fence_list=$(echo "$OWNERSHIP_MUST_NOT_TOUCH" | sed '/^$/d' | sed 's/^/  - /') || true
+
+  echo "## File Ownership Boundaries
+You OWN (read-write):
+${owns_list:-  (none)}
+You may READ (read-only):
+${reads_list:-  (none)}
+You MUST NOT TOUCH:
+${fence_list:-  (none)}
+If you need a change in a read-only or fenced file, add a \`// TODO(boundary): <description of what you need>\` comment in the closest owned file. Do NOT modify files in the MUST NOT TOUCH list."
+}
+
+# Read a value from the state file via jq expression.
+_state_get() {
+  jq -r "$1" "$STATE_FILE" 2>/dev/null
+}
+
+# Safe jq state update. Reads STATE_FILE, applies the jq filter, and atomically
+# replaces it. Exits with explicit error if jq fails (don't rely on set -e
+# propagation through && chains, which is broken in bash 3.2).
+_jq_update() {
+  # All args except the last are jq flags; the last is the filter expression
+  if ! jq "$@" "$STATE_FILE" > "${STATE_FILE}.tmp"; then
+    log ERROR "jq state update failed (filter: ${*: -1})"
+    rm -f "${STATE_FILE}.tmp"
+    return 1
+  fi
+  mv "${STATE_FILE}.tmp" "$STATE_FILE"
+}
+
+# Update phase status (in_progress | completed) with timestamp and session ID.
+_update_phase_status() {
+  local phase="$1" status="$2"
+  local now
+  now=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+  local session="${CURRENT_SESSION_ID:-}"
+
+  if [ "$status" = "in_progress" ]; then
+    _jq_update --arg p "$phase" --arg s "$status" --arg t "$now" --arg sid "$session" \
+      '.phases[$p] = ((.phases[$p] // {}) + {status: $s, session_id: $sid, started_at: $t})'
+  elif [ "$status" = "completed" ]; then
+    _jq_update --arg p "$phase" --arg s "$status" --arg t "$now" --arg sid "$session" \
+      '.phases[$p] = ((.phases[$p] // {}) + {status: $s, session_id: $sid, completed_at: $t})'
+  fi
+}
+
+# Refresh deterministic state from git. Called after every phase.
+_update_deterministic_state() {
+  if [ "$HAS_GIT" = false ]; then return 0; fi
+  cd "$PROJECT_ROOT"
+
+  # All files that changed during this session (tracked + new untracked)
+  local all_changed
+  all_changed=$(get_changed_files)
+
+  # New untracked files only (files created during this session)
+  local new_untracked=""
+  local current_untracked
+  current_untracked=$(git ls-files --others --exclude-standard 2>/dev/null)
+  if [ -f "$BASELINE_FILE" ]; then
+    new_untracked=$(comm -23 <(echo "$current_untracked" | sort) <(sort "$BASELINE_FILE"))
+  fi
+
+  # Convert newline-separated lists to JSON arrays
+  local changed_json created_json
+  # sed strips blank lines (grep -v '^$' exits 1 on no match, which triggers ERR with -E)
+  changed_json=$(echo "$all_changed" | sed '/^$/d' | jq -R . | jq -s '.' 2>/dev/null || echo '[]')
+  created_json=$(echo "$new_untracked" | sed '/^$/d' | jq -R . | jq -s '.' 2>/dev/null || echo '[]')
+
+  _jq_update --argjson changed "$changed_json" --argjson created "$created_json" \
+    '.deterministic.files_changed = $changed | .deterministic.files_created = $created'
+}
+
+# Update test results in deterministic state.
+_update_test_results() {
+  local final_status="$1" iterations="$2"
+
+  # Build suites JSON from the LAST_PASSED/FAILED globals
+  local suites_json="{}"
+  for name in $LAST_PASSED_SUITES; do
+    suites_json=$(echo "$suites_json" | jq --arg n "$name" '. + {($n): {"status": "pass", "exit_code": 0}}')
+  done
+  for name in $LAST_FAILED_SUITES; do
+    suites_json=$(echo "$suites_json" | jq --arg n "$name" '. + {($n): {"status": "fail", "exit_code": 1}}')
+  done
+
+  _jq_update --arg s "$final_status" --argjson i "$iterations" --argjson suites "$suites_json" \
+    '.deterministic.test_results = {final_status: $s, iterations_needed: $i, suites: $suites}'
+}
+
+# Record what was tried in a test_fix iteration. Called after each fix attempt
+# via run_claude. Appends a structured entry to the approach journal in state.
+_record_approach() {
+  local iteration="$1"
+
+  run_claude "Summarise in ONE sentence what you just changed to fix the test failures,
+and in ONE sentence what error pattern you were addressing.
+Output ONLY valid JSON (no markdown fences, no commentary):
+{\"summary\": \"...\", \"error_class\": \"...\", \"files_touched\": [\"file1.ts\", \"file2.ts\"]}"
+
+  local parsed=""
+  if parsed=$(_extract_json_from_response); then
+    if [ -n "$parsed" ]; then
+      _jq_update --argjson entry "$parsed" --argjson i "$iteration" \
+        '.deterministic.approach_journal += [($entry + {iteration: $i})]'
+      log OK "Approach journal: iteration ${iteration} recorded"
+      return 0
+    fi
+  fi
+
+  # Fallback: record that extraction failed so the journal still tracks the iteration
+  log WARN "Could not parse approach summary for iteration ${iteration} — recording fallback"
+  _jq_update --argjson i "$iteration" \
+    '.deterministic.approach_journal += [{iteration: $i, summary: "(extraction failed)", error_class: "unknown", files_touched: []}]'
+}
+
+# Format the approach journal for injection into test_fix prompts.
+# Returns formatted string, or empty string if no entries.
+_format_approach_journal() {
+  local journal
+  journal=$(jq -r '
+    (.deterministic.approach_journal // []) |
+    if length == 0 then ""
+    else
+      "PREVIOUS ATTEMPTS (do NOT repeat these — they all failed):\n" +
+      ([ .[] |
+        "- Iteration " + (.iteration | tostring) + ": " + .summary +
+        " [error: " + .error_class + "]" +
+        " [files: " + (.files_touched | join(", ")) + "]"
+      ] | join("\n"))
+    end
+  ' "$STATE_FILE" 2>/dev/null) || true
+
+  echo "$journal"
+}
+
+# Determine escalation tier for a given test_fix iteration.
+_tier_for_iteration() {
+  local iteration="$1"
+  if [ "$iteration" -lt "$TIER_2_AT" ]; then echo 1
+  elif [ "$iteration" -lt "$TIER_3_AT" ]; then echo 2
+  elif [ "$iteration" -lt "$TIER_4_AT" ]; then echo 3
+  else echo 4; fi
+}
+
+# ─── Claude Invocation ───────────────────────────────────────────────────────
+#
+# _invoke_claude — Single point for all Claude calls. Runs claude with a
+#   progress spinner, parses JSON output, updates session tracking, and
+#   stores the response in LAST_RESPONSE_TEXT for extraction parsing.
+#
+# run_claude — Continues the authoring conversation. On resume from crash,
+#   uses a three-tier fallback: --resume <id> → --continue → state injection.
+#
+# run_claude_fresh — Starts a new conversation (for quality phases).
+
+_invoke_claude() {
+  local prompt="$1"
+  shift
+  local full_prompt="${prompt} ${NO_QUESTIONS}"
+
+  # --dangerously-skip-permissions is required because the pipeline is autonomous.
+  # Without it, claude prompts for tool approval, but since output is captured
+  # there's no way to respond — the process hangs.
+  local cmd=(claude -p "$full_prompt" --dangerously-skip-permissions --output-format json)
+  if [ $# -gt 0 ]; then
+    cmd+=("$@")
+  fi
+
+  local tmp_output exit_code=0
+  tmp_output=$(mktemp)
+
+  # Show progress spinner while Claude works
+  local spinner_pid=""
+  if [ -t 1 ]; then
+    _show_progress "${CURRENT_PHASE_NAME:-Claude} ..." &
+    spinner_pid=$!
+    # Disown so the spinner doesn't produce job control messages
+    disown "$spinner_pid" 2>/dev/null || true
+  fi
+
+  # Run claude, capture output to temp file
+  "${cmd[@]}" > "$tmp_output" 2>&1 || exit_code=$?
+
+  # Stop spinner and clear the line
+  if [ -n "$spinner_pid" ]; then
+    kill "$spinner_pid" 2>/dev/null
+    wait "$spinner_pid" 2>/dev/null || true
+    printf "\r\033[K"
+  fi
+
+  local raw_output
+  raw_output=$(<"$tmp_output")
+  rm -f "$tmp_output"
+
+  # Parse session ID and response text from JSON.
+  # `|| true` lives INSIDE the command substitution so that a jq failure
+  # (e.g. non-JSON response, here-string corner case) can never propagate
+  # a non-zero exit to the assignment and fire the global ERR trap.
+  local session_id response_text
+  session_id=$(jq -r '.session_id // empty' <<< "$raw_output" 2>/dev/null || true)
+  response_text=$(jq -r '.result // empty' <<< "$raw_output" 2>/dev/null || true)
+
+  # If JSON parsing failed, treat raw output as response text
+  if [ -z "$response_text" ]; then
+    response_text="$raw_output"
+  fi
+
+  # Update session tracking
+  if [ -n "$session_id" ]; then
+    CURRENT_SESSION_ID="$session_id"
+  fi
+
+  # Store for extraction parsing
+  LAST_RESPONSE_TEXT="$response_text"
+
+  # Display and log
+  echo "$response_text" | tee -a "$LOG_FILE"
+
+  return $exit_code
+}
+
+# Continue the authoring conversation. On resume from crash, uses a three-tier
+# fallback: --resume <id> → --continue → structured state injection.
+run_claude() {
+  local prompt="$1"
+  log INFO "Running Claude: ${prompt:0:80}..."
+
+  # Resuming from crash — try the fallback chain
+  if [ -n "$RESUME_SESSION_ID" ]; then
+    local saved_id="$RESUME_SESSION_ID"
+    RESUME_SESSION_ID=""  # Clear so subsequent calls use --continue
+
+    log INFO "Resuming session ${saved_id:0:12}..."
+    if _invoke_claude "$prompt" --resume "$saved_id"; then
+      return 0
+    fi
+
+    log WARN "Session resume failed, trying --continue..."
+    if _invoke_claude "$prompt" --continue; then
+      return 0
+    fi
+
+    # Last resort: inject structured state into fresh context.
+    # This replaces the old raw transcript injection — structured state
+    # is more targeted and less noisy.
+    if [ -f "$STATE_FILE" ]; then
+      log WARN "--continue failed, falling back to structured state..."
+      local state_context
+      state_context=$(_build_context_pack "final")
+      _invoke_claude "Context from previous pipeline phases:
+
+${state_context}
+
+---
+
+${prompt}"
+      return $?
+    fi
+
+    log WARN "No fallback available, starting fresh..."
+    _invoke_claude "$prompt"
+    return $?
+  fi
+
+  # Normal execution — continue the conversation
+  _invoke_claude "$prompt" --continue
+}
+
+# Start a new conversation (no --continue). Used for quality phases that
+# receive context packs instead of relying on conversation memory.
+run_claude_fresh() {
+  local prompt="$1"
+  log INFO "Running Claude (fresh context): ${prompt:0:80}..."
+  _invoke_claude "$prompt"
+}
+
+# ─── Extraction Protocol ─────────────────────────────────────────────────────
+#
+# Called once at the authoring/quality seam (after test_fix, before skill_chain).
+# Asks Claude to summarise the authoring work into structured JSON, then merges
+# it into the state file's semantic section. This is the single extra Claude call
+# that funds all subsequent fresh sessions with bounded context.
+
+_extract_authoring_summary() {
+  log INFO "Extracting authoring summary at seam..."
+
+  run_claude "You have completed the planning, implementation, and test-fixing phases. Before moving to code review, summarise your work as structured JSON.
+
+Additionally, list all assumptions your implementation depends on that are NOT verified by the tests you wrote. Focus on:
+- Data model assumptions (table vs view, column semantics, implicit filters)
+- Ordering assumptions (this script runs after X, Y must have happened first)
+- Environment assumptions (config values, feature flags, external service state)
+- Concurrency assumptions (no other process modifies this data concurrently)
+
+Output ONLY valid JSON (no markdown fences, no commentary before or after). Use these exact fields:
+
+{
+  \"plan_intent\": \"1-2 sentence summary of what was planned and why\",
+  \"plan_checklist\": [\"short description of each plan item\"],
+  \"governance_ids\": [\"principle IDs from CONTEXT_INDEX.md that were applied, or empty array\"],
+  \"implementation_summary\": \"2-3 sentences describing what was built, key files, and approach\",
+  \"key_decisions\": [{\"decision\": \"what was decided\", \"rationale\": \"why\"}],
+  \"test_fix_summary\": \"what broke during testing and how it was fixed, or 'All tests passed on first iteration'\",
+  \"assumptions_carried_forward\": [
+    {
+      \"id\": \"A001\",
+      \"assumption\": \"description of what is assumed\",
+      \"depends_on\": \"D1-001 or null if no link to decisions manifest\",
+      \"verified_by\": null,
+      \"impact_if_wrong\": \"what breaks if assumption is wrong\",
+      \"suggested_verification\": \"how to check\"
+    }
+  ]
+}"
+
+  # Try to parse the response as JSON directly
+  local parsed=""
+  if parsed=$(echo "$LAST_RESPONSE_TEXT" | jq '.' 2>/dev/null); then
+    _jq_update --argjson s "$parsed" \
+      '.semantic = (.semantic + $s)'
+    log OK "Authoring summary extracted and saved to state"
+    _save_assumptions "$parsed"
+    return 0
+  fi
+
+  # Claude may have wrapped JSON in markdown fences — extract and retry
+  local extracted
+  extracted=$(echo "$LAST_RESPONSE_TEXT" | sed -n '/^```\(json\)\{0,1\}$/,/^```$/p' | sed '1d;$d')
+  if [ -n "$extracted" ] && parsed=$(echo "$extracted" | jq '.' 2>/dev/null); then
+    _jq_update --argjson s "$parsed" \
+      '.semantic = (.semantic + $s)'
+    log OK "Authoring summary extracted (from markdown fence) and saved to state"
+    _save_assumptions "$parsed"
+    return 0
+  fi
+
+  log WARN "Could not parse extraction response as JSON — semantic state will be empty"
+  log WARN "Quality phases will proceed with deterministic context only"
+}
+
+# Extract assumptions to a separate file for cross-deliverable use.
+_save_assumptions() {
+  local parsed="$1"
+  if [ "${EXPLAIN_PHASES:-true}" != "true" ]; then
+    return 0
+  fi
+
+  _ensure_explain_dir
+  local assumptions
+  assumptions=$(echo "$parsed" | jq '.assumptions_carried_forward // []' 2>/dev/null)
+  if [ -n "$assumptions" ] && [ "$assumptions" != "null" ] && [ "$assumptions" != "[]" ]; then
+    echo "$assumptions" > "$EXPLAIN_DIR/assumptions.json"
+    log OK "Assumptions saved to $EXPLAIN_DIR/assumptions.json"
+
+    # Validate against invariants if artifacts available
+    if [ "$HAS_ARTIFACTS" = true ]; then
+      local invariants_data
+      invariants_data=$(_read_artifact "invariants")
+      if [ -n "$invariants_data" ]; then
+        local match_count
+        match_count=$(python3 -c "
+import json, sys
+assumptions = json.loads(sys.argv[1])
+invariants = json.loads(sys.argv[2])
+inv_texts = [i.get('description','').lower() for i in invariants.get('invariants',[])]
+count = 0
+for a in assumptions:
+  words = [w for w in a.get('assumption','').lower().split() if len(w) > 4]
+  for inv in inv_texts:
+    if any(w in inv for w in words):
+      count += 1
+      break
+print(count)
+" "$assumptions" "$invariants_data" 2>/dev/null || echo "0")
+        if [ "$match_count" -gt 0 ]; then
+          log WARN "Assumptions: ${match_count} assumption(s) may relate to known invariants — review $EXPLAIN_DIR/assumptions.json"
+        fi
+      fi
+    fi
+  fi
+}
+
+# Called at the end of phase_test_fix after all tests pass.
+# Maps spec requirements to test coverage, identifies gaps.
+_extract_coverage_map() {
+  if [ "${EXPLAIN_PHASES:-true}" != "true" ]; then
+    return 0
+  fi
+
+  _ensure_explain_dir
+  log INFO "Extracting coverage map..."
+
+  # Build artifact context for failure topology
+  local artifact_prompt=""
+  if [ "$HAS_ARTIFACTS" = true ]; then
+    local failure_topology
+    failure_topology=$(_read_artifact "failure_topology")
+    if [ -n "$failure_topology" ]; then
+      # Trim to relevant failure modes only (first 10 to avoid prompt bloat)
+      local trimmed
+      trimmed=$(echo "$failure_topology" | jq '{failure_modes: .failure_modes[:10]}' 2>/dev/null || echo "")
+      if [ -n "$trimmed" ]; then
+        artifact_prompt+="Known failure modes for the codebase (check if any relate to this change):
+\`\`\`json
+${trimmed}
+\`\`\`
+
+"
+      fi
+    fi
+  fi
+
+  local spec_content=""
+  [ -f "$SPEC_FILE" ] && spec_content=$(cat "$SPEC_FILE")
+
+  run_claude "All tests pass. Now assess test coverage against the spec requirements.
+
+${artifact_prompt}The spec:
+---
+${spec_content}
+---
+
+For each requirement or acceptance criterion in the spec, identify:
+- Whether a test exists that covers it
+- Which test (file:line) covers it
+- Any requirement that has NO test
+
+Also identify scenarios that are implied by the requirements but not explicitly stated — edge cases, interaction effects, error paths that a careful reader would expect to be tested.
+
+Output ONLY valid JSON (no markdown fences, no commentary before or after):
+{
+  \"covered\": [
+    {
+      \"requirement\": \"...\",
+      \"test\": \"file:line\",
+      \"confidence\": \"direct|indirect\"
+    }
+  ],
+  \"uncovered\": [
+    {
+      \"requirement\": \"...\",
+      \"source\": \"where this requirement comes from\",
+      \"severity\": \"high|medium|low\",
+      \"reason\": \"why it is not covered\"
+    }
+  ],
+  \"implicit_scenarios\": [
+    {
+      \"scenario\": \"...\",
+      \"description\": \"...\",
+      \"severity\": \"high|medium|low\"
+    }
+  ]
+}"
+
+  local parsed
+  if parsed=$(_extract_json_from_response); then
+    if [ -n "$parsed" ]; then
+      echo "$parsed" > "$EXPLAIN_DIR/coverage_map.json"
+      _jq_update --argjson c "$parsed" '.semantic.coverage_map = $c'
+      log OK "Coverage map saved to $EXPLAIN_DIR/coverage_map.json"
+
+      # Check for high-severity uncovered items
+      local high_count
+      high_count=$(echo "$parsed" | jq '[.uncovered[]? | select(.severity == "high")] | length' 2>/dev/null || echo "0")
+      if [ "$high_count" -gt 0 ]; then
+        log WARN "Coverage map: ${high_count} high-severity uncovered requirement(s)"
+        if [ "${COVERAGE_GATE:-false}" = "true" ]; then
+          log INFO "COVERAGE_GATE enabled — review gaps at: $EXPLAIN_DIR/coverage_map.json"
+          log INFO "Press Enter to continue, or Ctrl+C to abort..."
+          read -r
+        fi
+      fi
+    else
+      log WARN "Could not parse coverage map — continuing without it"
+    fi
+  else
+    log WARN "Could not parse coverage map — continuing without it"
+  fi
+}
+
+# Called at the authoring/quality seam after _extract_authoring_summary.
+# Deterministic audit of test file diffs — counts deleted vs added test
+# assertions (it/describe/expect blocks) and stores the results in state.
+# The skill_chain reviewer uses these counts to justify each deletion.
+# Zero LLM cost — pure git diff analysis.
+_audit_test_deletions() {
+  if [ "$HAS_GIT" = false ] || [ -z "$BASELINE_COMMIT" ]; then
+    log WARN "No git baseline — skipping test deletion audit"
+    return 0
+  fi
+
+  log INFO "Auditing test file changes..."
+  cd "$PROJECT_ROOT"
+
+  local test_diff
+  # shellcheck disable=SC2086
+  test_diff=$(git diff "$BASELINE_COMMIT" -- ${TEST_FILE_GLOBS[*]} 2>/dev/null || true)
+
+  if [ -z "$test_diff" ]; then
+    log OK "No test files changed — skipping audit"
+    _jq_update '.semantic.test_audit = {"deleted_assertions": 0, "added_assertions": 0, "net": 0, "deleted_blocks": [], "status": "no_test_changes"}'
+    return 0
+  fi
+
+  # Count deleted and added assertion/block lines
+  local deleted_assertions added_assertions
+  deleted_assertions=$(echo "$test_diff" | grep '^-' | grep -v '^---' | grep -cE '\b(it|test|expect|describe)\(' || true)
+  added_assertions=$(echo "$test_diff" | grep '^+' | grep -v '^+++' | grep -cE '\b(it|test|expect|describe)\(' || true)
+  local net=$((added_assertions - deleted_assertions))
+
+  # Extract deleted it() block descriptions for the reviewer
+  local deleted_blocks
+  deleted_blocks=$(echo "$test_diff" | grep '^-' | grep -v '^---' | grep -oE "\b(it|test)\(['\"]([^'\"]+)" | sed "s/^it('//;s/^it(\"//;s/^test('//;s/^test(\"//" || true)
+
+  # Build JSON array of deleted block names
+  local blocks_json="[]"
+  if [ -n "$deleted_blocks" ]; then
+    blocks_json=$(echo "$deleted_blocks" | jq -R -s 'split("\n") | map(select(length > 0))' 2>/dev/null || echo "[]")
+  fi
+
+  _jq_update \
+    --argjson d "$deleted_assertions" \
+    --argjson a "$added_assertions" \
+    --argjson n "$net" \
+    --argjson b "$blocks_json" \
+    '.semantic.test_audit = {deleted_assertions: $d, added_assertions: $a, net: $n, deleted_blocks: $b, status: "audited"}'
+
+  if [ "$net" -lt -3 ]; then
+    log WARN "Net test assertion loss: $net (deleted=$deleted_assertions, added=$added_assertions)"
+    if [ -n "$deleted_blocks" ]; then
+      log WARN "Deleted test blocks:"
+      echo "$deleted_blocks" | while IFS= read -r line; do
+        [ -n "$line" ] && log WARN "  - $line"
+      done
+    fi
+    log WARN "skill_chain reviewer will audit each deletion for justification"
+  else
+    log OK "Test audit: +$added_assertions / -$deleted_assertions (net: $net)"
+  fi
+}
+
+# Called after fresh_review to capture warnings, limitations, and follow-up items.
+# Continues the fresh_review conversation (run_claude, not run_claude_fresh) so
+# Claude has full context of what it just reviewed. The findings flow into the
+# final phase's context pack, which is where "Known Limitations" comes from.
+_extract_review_findings() {
+  log INFO "Extracting review findings..."
+
+  run_claude "Summarise the review you just completed as structured JSON.
+
+Output ONLY valid JSON (no markdown fences, no commentary). Use these exact fields:
+
+{
+  \"issues_fixed\": [\"brief description of each issue you found and fixed\"],
+  \"warnings\": [\"things worth noting but not blocking — limitations, edge cases, follow-up work\"],
+  \"approved_files\": [\"files that passed review without issues\"]
+}"
+
+  local parsed=""
+  if parsed=$(echo "$LAST_RESPONSE_TEXT" | jq '.' 2>/dev/null); then
+    _jq_update --argjson f "$parsed" \
+      '.semantic.review_findings = $f'
+    log OK "Review findings saved to state"
+    return 0
+  fi
+
+  # Try extracting from markdown fences
+  local extracted
+  extracted=$(echo "$LAST_RESPONSE_TEXT" | sed -n '/^```\(json\)\{0,1\}$/,/^```$/p' | sed '1d;$d')
+  if [ -n "$extracted" ] && parsed=$(echo "$extracted" | jq '.' 2>/dev/null); then
+    _jq_update --argjson f "$parsed" \
+      '.semantic.review_findings = $f'
+    log OK "Review findings saved to state (from markdown fence)"
+    return 0
+  fi
+
+  log WARN "Could not parse review findings — final summary will lack limitation details"
+}
+
+# Called after skill_chain to capture what the code review, security audit, and
+# simplification passes found and fixed. Continues the skill_chain conversation.
+_extract_skill_chain_findings() {
+  log INFO "Extracting skill chain findings..."
+
+  run_claude "Summarise the code review, pattern conformance, security review, and simplification you just completed as structured JSON.
+
+Output ONLY valid JSON (no markdown fences, no commentary). Use these exact fields:
+
+{
+  \"code_review_issues\": [\"brief description of each code quality issue found and fixed\"],
+  \"pattern_conformance\": {
+    \"deviations_reverted\": [\"brief description of each reverted deviation\"],
+    \"deviations_kept\": [\"brief description of each kept deviation with rationale\"],
+    \"patterns_conformed\": [\"list of pattern areas that conform\"]
+  },
+  \"security_assessment\": \"1-2 sentence summary of security findings (issues found or verified clean)\",
+  \"simplifications\": [\"brief description of each simplification made\"],
+  \"verified_clean\": [\"aspects verified with no issues (e.g. layer boundaries, naming, error handling)\"]
+}"
+
+  local parsed=""
+  if parsed=$(echo "$LAST_RESPONSE_TEXT" | jq '.' 2>/dev/null); then
+    _jq_update --argjson f "$parsed" \
+      '.semantic.skill_chain_findings = $f'
+    log OK "Skill chain findings saved to state"
+    return 0
+  fi
+
+  local extracted
+  extracted=$(echo "$LAST_RESPONSE_TEXT" | sed -n '/^```\(json\)\{0,1\}$/,/^```$/p' | sed '1d;$d')
+  if [ -n "$extracted" ] && parsed=$(echo "$extracted" | jq '.' 2>/dev/null); then
+    _jq_update --argjson f "$parsed" \
+      '.semantic.skill_chain_findings = $f'
+    log OK "Skill chain findings saved to state (from markdown fence)"
+    return 0
+  fi
+
+  log WARN "Could not parse skill chain findings"
+}
+
+# Called after doc_update to capture which docs were updated and how.
+# Continues the doc_update conversation.
+_extract_doc_update_summary() {
+  log INFO "Extracting doc update summary..."
+
+  run_claude "Summarise the documentation updates you just made as structured JSON.
+
+Output ONLY valid JSON (no markdown fences, no commentary). Use these exact fields:
+
+{
+  \"docs_updated\": [{\"file\": \"path/to/doc.md\", \"changes\": \"brief description of what was updated\"}],
+  \"docs_unchanged\": [\"files checked but not needing updates\"]
+}"
+
+  local parsed=""
+  if parsed=$(echo "$LAST_RESPONSE_TEXT" | jq '.' 2>/dev/null); then
+    _jq_update --argjson f "$parsed" \
+      '.semantic.doc_update_summary = $f'
+    log OK "Doc update summary saved to state"
+    return 0
+  fi
+
+  local extracted
+  extracted=$(echo "$LAST_RESPONSE_TEXT" | sed -n '/^```\(json\)\{0,1\}$/,/^```$/p' | sed '1d;$d')
+  if [ -n "$extracted" ] && parsed=$(echo "$extracted" | jq '.' 2>/dev/null); then
+    _jq_update --argjson f "$parsed" \
+      '.semantic.doc_update_summary = $f'
+    log OK "Doc update summary saved to state (from markdown fence)"
+    return 0
+  fi
+
+  log WARN "Could not parse doc update summary"
+}
+
+# ─── Escalation Prompt Builders ─────────────────────────────────────────────
+#
+# Used by the tiered escalation loop in phase_test_fix when ESCALATION_ENABLED=true.
+
+# Tier 2: Re-anchor with spec intent, decisions, approach journal, and intent map.
+_build_reanchor_prompt() {
+  local truncated_output="$1"
+
+  local spec_content=""
+  [ -f "$SPEC_FILE" ] && spec_content="$(cat "$SPEC_FILE")"
+
+  local decisions=""
+  decisions=$(_state_get '.semantic.decisions_manifest // empty')
+  if [ -n "$decisions" ]; then
+    decisions=$(echo "$decisions" | jq -r '
+      [ (.deliverables // [])[] |
+        .title + ":\n" +
+        ([ (.decisions // [])[] | "  - " + .choice + " (" + .rationale + ")" ] | join("\n"))
+      ] | join("\n\n")
+    ' 2>/dev/null) || decisions=""
+  fi
+
+  local journal=""
+  journal=$(_format_approach_journal)
+
+  # Intent map section (from D4 — graceful if absent)
+  local intent_section=""
+  local intent_map
+  intent_map=$(_state_get '.semantic.intent_map // empty')
+  if [ -n "$intent_map" ] && [ "$intent_map" != "null" ]; then
+    intent_section=$(echo "$intent_map" | jq -r '
+      "INTENT MAP: These tests encode the acceptance criteria:\n" +
+      ([ .[] |
+        ([ (.intents // [])[] |
+          "- [" + (.layer // "?") + "] " + .test_name + ": " + .expected_behaviour
+        ] | join("\n"))
+      ] | join("\n"))
+    ' 2>/dev/null) || intent_section=""
+  fi
+
+  local iteration_count=$((TIER_2_AT - 1))
+
+  echo "IMPORTANT: You have failed to fix these tests ${iteration_count} times.
+Before attempting another fix, re-read the original intent and your decisions.
+
+ORIGINAL SPEC:
+${spec_content}
+
+YOUR DECISIONS:
+${decisions:-"(not available)"}
+
+${journal}
+
+${intent_section}
+
+CURRENT FAILURES:
+Failed suites: ${LAST_FAILED_SUITES}
+Passed suites: ${LAST_PASSED_SUITES}
+
+\`\`\`
+${truncated_output}
+\`\`\`
+
+Re-evaluate: is your current approach sound, or is there a design-level issue
+that tactical fixes cannot resolve? If the approach is wrong, describe what needs
+to change fundamentally before attempting the fix. Then fix the code."
+}
+
+# Tier 3: Self-contained prompt for a fresh consultation session.
+_build_consultation_prompt() {
+  local truncated_output="$1"
+
+  local spec_intent
+  spec_intent=$(_state_get '.semantic.plan_intent // "(not extracted)"')
+
+  local journal=""
+  journal=$(_format_approach_journal)
+
+  local changed_files=""
+  changed_files=$(_state_get '[ (.deterministic.files_changed // [])[] ] | join(", ")')
+
+  # Intent map for intent-vs-reality section
+  local intent_vs_reality=""
+  local intent_map
+  intent_map=$(_state_get '.semantic.intent_map // empty')
+  if [ -n "$intent_map" ] && [ "$intent_map" != "null" ]; then
+    intent_vs_reality=$(echo "$intent_map" | jq -r --arg failed "$LAST_FAILED_SUITES" '
+      "INTENT vs REALITY:\n" +
+      ([ .[] | .intents[]? |
+        "- INTENT: \"" + .test_name + "\"\n  EXPECTED: " + .expected_behaviour + "\n  STATUS: " +
+        (if ($failed | contains(.test_name)) then "FAILING" else "UNKNOWN" end)
+      ] | join("\n"))
+    ' 2>/dev/null) || intent_vs_reality=""
+  fi
+
+  # File tree (limited to 300 entries)
+  local file_tree=""
+  file_tree=$(find "$PROJECT_ROOT" \( -name '*.ts' -o -name '*.tsx' -o -name '*.py' -o -name '*.ex' -o -name '*.exs' -o -name '*.go' -o -name '*.rs' \) -not -path '*/node_modules/*' -not -path '*/.git/*' 2>/dev/null | head -300)
+
+  echo "You are an architectural consultant reviewing a stuck implementation.
+
+GOAL: ${spec_intent}
+
+FILES CHANGED: ${changed_files}
+
+${journal}
+
+${intent_vs_reality}
+
+PROJECT FILE TREE (sample):
+${file_tree}
+
+CURRENT TEST FAILURES:
+Failed suites: ${LAST_FAILED_SUITES}
+
+\`\`\`
+${truncated_output}
+\`\`\`
+
+Diagnose why the current approach is failing and propose 2-3 alternative approaches.
+Output ONLY valid JSON (no markdown fences, no commentary):
+{
+  \"diagnosis\": \"1-3 sentences on why the current approach is failing\",
+  \"alternatives\": [
+    {
+      \"id\": \"A\",
+      \"summary\": \"One-line description\",
+      \"approach\": \"2-3 sentences on what would change architecturally\",
+      \"why_it_might_work\": \"Why this avoids the root cause\",
+      \"files_affected\": [\"file1.ts\"],
+      \"risk\": \"What could go wrong\",
+      \"confidence\": \"high|medium|low\"
+    }
+  ]
+}"
+}
+
+# Build structured intent-vs-reality gap analysis for the human checkpoint.
+_build_intent_gap_analysis() {
+  local intent_map
+  intent_map=$(_state_get '.semantic.intent_map // empty')
+
+  if [ -n "$intent_map" ] && [ "$intent_map" != "null" ]; then
+    echo "$intent_map" | jq -r --arg failed "$LAST_FAILED_SUITES" '
+      "Intent Gap Analysis:\n" +
+      ([ .[] | .intents[]? |
+        (if ($failed | contains(.test_name)) then
+          "  FAILING: " + .test_name + "\n    Expected: " + .expected_behaviour
+        else empty end)
+      ] | if length == 0 then "  (no intent map entries match failing suites)"
+          else join("\n") end)
+    ' 2>/dev/null || echo "Intent Gap Analysis: (could not parse intent map)"
+  else
+    echo "Intent Gap Analysis: (no structured intent map available)
+  Failing suites: ${LAST_FAILED_SUITES}"
+  fi
+}
+
+# Tier 4: Present alternatives to the human, read their choice.
+_present_alternatives() {
+  local truncated_output="$1"
+
+  local gap_analysis
+  gap_analysis=$(_build_intent_gap_analysis)
+
+  local diagnosis
+  diagnosis=$(_state_get '.deterministic.escalation.diagnosis // "(no diagnosis)"')
+
+  local journal=""
+  journal=$(_format_approach_journal)
+
+  local alternatives_display
+  alternatives_display=$(jq -r '
+    [ (.deterministic.escalation.alternatives // [])[] |
+      "  " + .id + ") " + .summary + " (confidence: " + .confidence + ", files: " + (.files_affected | length | tostring) + ")\n" +
+      "     " + .approach
+    ] | join("\n\n")
+  ' "$STATE_FILE" 2>/dev/null) || alternatives_display="(no alternatives available)"
+
+  # Print to terminal (stderr so it shows even when stdout is captured)
+  cat >&2 <<EOF
+
+══════════════════════════════════════════════════════════════
+TEST-FIX ESCALATION: Implementation stuck after $((TIER_4_AT - 1)) iterations.
+
+${gap_analysis}
+
+Diagnosis: ${diagnosis}
+
+What was tried:
+${journal:-"(no approach journal)"}
+
+Alternatives:
+${alternatives_display}
+
+Enter A/B/C to try an alternative, R to retry current approach,
+or Q to abort pipeline:
+══════════════════════════════════════════════════════════════
+EOF
+
+  local choice=""
+  read -r choice
+  echo "$choice"
+}
+
+# Resume implementation with a chosen alternative approach.
+_resume_with_alternative() {
+  local alt_json="$1"
+  local truncated_output="$2"
+
+  local alt_id alt_summary alt_approach alt_files
+  alt_id=$(echo "$alt_json" | jq -r '.id // "?"')
+  alt_summary=$(echo "$alt_json" | jq -r '.summary // ""')
+  alt_approach=$(echo "$alt_json" | jq -r '.approach // ""')
+  alt_files=$(echo "$alt_json" | jq -r '[ .files_affected // [] | .[] ] | join(", ")')
+
+  # Record the choice in state
+  _jq_update --arg id "$alt_id" '.deterministic.escalation.chosen = $id'
+
+  run_claude "CHANGE OF APPROACH. The previous approach failed repeatedly.
+
+NEW APPROACH (${alt_id}): ${alt_summary}
+${alt_approach}
+
+FILES TO CHANGE: ${alt_files}
+
+CURRENT FAILURES:
+Failed suites: ${LAST_FAILED_SUITES}
+Passed suites: ${LAST_PASSED_SUITES}
+
+\`\`\`
+${truncated_output}
+\`\`\`
+
+Re-implement the failing section using this new approach.
+Do NOT continue with the old approach.
+Make the failing tests pass."
+}
+
+# ─── Pattern Conformance ────────────────────────────────────────────────────
+#
+# Called within phase_skill_chain to check implementation against derived patterns.
+
+_run_pattern_conformance() {
+  local baseline
+  baseline=$(_state_get '.semantic.pattern_baseline // empty')
+  if [ -z "$baseline" ] || [ "$baseline" = "null" ]; then
+    log INFO "No pattern baseline — skipping conformance review"
+    return 0
+  fi
+
+  local existing_deviations
+  existing_deviations=$(_state_get '[ (.semantic.pattern_baseline.existing_deviations // [])[] | "- " + .file + ":" + (.line | tostring) + ": " + .comment ] | join("\n")')
+
+  run_claude "IMPORTANT: Tests have already passed. Do NOT re-run tests.
+
+Review all changed files for PATTERN CONFORMANCE against this baseline:
+
+${baseline}
+
+Previously accepted deviations (do NOT re-litigate these unless the
+surrounding code has changed enough to invalidate the rationale):
+${existing_deviations:-"(none)"}
+
+For each pattern in the baseline, check whether your implementation conforms.
+For each DEVIATION you find:
+1. State what the existing pattern is and what you did differently
+2. List PROS of the new approach (be honest — real benefits only)
+3. List CONS of the new approach (focus on consistency cost, maintenance burden,
+   reader confusion, contract violations)
+4. Verdict: if cons outweigh pros → REVERT to existing pattern and make the change.
+   If pros outweigh → KEEP but add a PATTERN-DEVIATION comment at the deviation site.
+
+The bar for keeping a deviation is: \"this is meaningfully better AND the existing
+pattern cannot accommodate the requirement.\" Pattern consistency has inherent value
+that must be overcome.
+
+After reviewing and acting on all deviations, output a JSON summary.
+Output ONLY valid JSON (no markdown fences, no commentary):
+{
+  \"deviations\": [
+    {
+      \"id\": \"DEV-001\",
+      \"pattern_id\": \"P001\",
+      \"area\": \"description\",
+      \"existing_pattern\": \"what the codebase does\",
+      \"implementation_pattern\": \"what was implemented\",
+      \"pros\": [\"...\"],
+      \"cons\": [\"...\"],
+      \"verdict\": \"revert|keep\",
+      \"rationale\": \"1-2 sentences on why this verdict\",
+      \"action_taken\": \"what was changed (if revert) or comment added (if keep)\"
+    }
+  ],
+  \"conforms\": [\"P002\", \"P003\"]
+}"
+}
+
+_extract_conformance_findings() {
+  log INFO "Extracting conformance findings..."
+
+  local parsed=""
+  if parsed=$(_extract_json_from_response); then
+    if [ -n "$parsed" ]; then
+      _jq_update --argjson c "$parsed" '.semantic.conformance_findings = $c'
+      _ensure_explain_dir
+      echo "$parsed" > "$EXPLAIN_DIR/conformance_findings.json"
+      log OK "Conformance findings saved to state"
+
+      # Log per-pattern summary
+      local summary
+      summary=$(echo "$parsed" | jq -r '
+        ([ (.conforms // [])[] | "  ✓ " + . + ": conforms" ] | join("\n")) +
+        "\n" +
+        ([ (.deviations // [])[] |
+          "  ✗ " + .area + ": DEVIATION → verdict: " + .verdict +
+          (if .verdict == "revert" then " → reverted" else " (documented)" end)
+        ] | join("\n"))
+      ' 2>/dev/null) || summary=""
+      [ -n "$summary" ] && log INFO "Pattern conformance:\n${summary}"
+      return 0
+    fi
+  fi
+
+  log WARN "Could not parse conformance findings"
+}
+
+# ─── Context Pack Builder ────────────────────────────────────────────────────
+#
+# Assembles a tailored markdown prompt from the state file for each quality phase.
+# Each phase gets different context:
+#   skill_chain:     intent + files + test status (needs intent to judge correctness)
+#   loc_enforcement: files + prior findings (mechanical — doesn't need intent)
+#   fresh_review:    files + prior phases only, NO intent (cold review, avoids anchoring)
+#   doc_update:      intent + files + all prior findings (needs to know the feature)
+#   final:           full state (produces human-readable summary)
+
+_build_context_pack() {
+  local phase="$1"
+
+  case "$phase" in
+    skill_chain)
+      jq -r '
+        "## Session Context\n\n" +
+        "**Goal:** " + (.semantic.plan_intent // "(not extracted)") + "\n\n" +
+        "**Implementation:** " + (.semantic.implementation_summary // "(not extracted)") + "\n\n" +
+        "**Key decisions:**\n" +
+          ([ (.semantic.key_decisions // [])[] | "- " + .decision + ": " + .rationale ] | join("\n")) + "\n\n" +
+        "**Files changed:**\n" +
+          ([ (.deterministic.files_changed // [])[] | "- " + . ] | join("\n")) + "\n\n" +
+        "**Test status:** " + (.deterministic.test_results.final_status // "unknown") +
+          " after " + ((.deterministic.test_results.iterations_needed // 0) | tostring) + " iteration(s).\n" +
+        (.semantic.test_fix_summary // "") + "\n\n" +
+        "**Approach journal:**\n" +
+          ([ (.deterministic.approach_journal // [])[] |
+             "- Iteration " + (.iteration | tostring) + ": " + .summary +
+             " [error: " + .error_class + "]" ]
+           | if length == 0 then "(no iterations needed)" else join("\n") end) + "\n\n" +
+        "**CI checks:** " + (.deterministic.ci_checks_results.final_status // "pending") +
+          " (auto-fixed: " +
+          ([ (.deterministic.ci_checks_results.auto_fixed // [])[] ] | if length == 0 then "none" else join(", ") end) +
+          ", Claude-fixed: " +
+          ([ (.deterministic.ci_checks_results.claude_fixed // [])[] ] | if length == 0 then "none" else join(", ") end) +
+          ")" + "\n\n" +
+        "**Coverage gaps:**\n" +
+          (if (.semantic.coverage_map | type) == "object" then
+            ([ (.semantic.coverage_map.uncovered // [])[] | "- [" + .severity + "] " + .requirement + ": " + .reason ] | if length == 0 then "(none)" else join("\n") end)
+          else "(not captured)" end) + "\n\n" +
+        "**Unverified assumptions:**\n" +
+          (if (.semantic.assumptions_carried_forward | type) == "array" and ((.semantic.assumptions_carried_forward | length) > 0) then
+            ([ (.semantic.assumptions_carried_forward)[] | "- " + .assumption + " (impact if wrong: " + .impact_if_wrong + ")" ] | join("\n"))
+          else "(none)" end)
+      ' "$STATE_FILE" 2>/dev/null || echo "## Session Context
+
+(state unavailable — review the changed files directly)"
+      ;;
+
+    loc_enforcement)
+      jq -r '
+        "## Session Context\n\n" +
+        "**Completed quality phases:** " +
+          ([ (.semantic.completed_quality_phases // [])[] ] | if length == 0 then "none" else join(", ") end) + "\n\n" +
+        "**Files changed:**\n" +
+          ([ (.deterministic.files_changed // [])[] | "- " + . ] | join("\n"))
+      ' "$STATE_FILE" 2>/dev/null || echo "## Session Context
+
+(state unavailable)"
+      ;;
+
+    fresh_review)
+      # NO intent — cold review to avoid anchoring bias.
+      # Includes prior quality phases so the reviewer doesn't re-report fixed issues.
+      # Also includes impact assessment and assumptions for the cold reviewer to challenge.
+      {
+        jq -r '
+          "## Session Context\n\n" +
+          "**Completed quality phases:** " +
+            ([ (.semantic.completed_quality_phases // [])[] ] | if length == 0 then "none" else join(", ") end) + "\n\n" +
+          "**Files changed:**\n" +
+            ([ (.deterministic.files_changed // [])[] | "- " + . ] | join("\n")) + "\n\n" +
+          "**Files created:**\n" +
+            ([ (.deterministic.files_created // [])[] | "- " + . ] | join("\n"))
+        ' "$STATE_FILE" 2>/dev/null || echo "## Session Context
+
+(state unavailable)"
+
+        # Inject impact assessment if available
+        if [ -f "$EXPLAIN_DIR/impact_assessment.md" ]; then
+          echo ""
+          echo "**Impact Assessment:**"
+          cat "$EXPLAIN_DIR/impact_assessment.md"
+        fi
+        # Inject assumptions for the cold reviewer to challenge
+        if [ -f "$EXPLAIN_DIR/assumptions.json" ]; then
+          local assumptions_content
+          assumptions_content=$(cat "$EXPLAIN_DIR/assumptions.json" 2>/dev/null)
+          if [ -n "$assumptions_content" ] && [ "$assumptions_content" != "[]" ]; then
+            echo ""
+            echo "**Unverified Assumptions (challenge these):**"
+            echo '```json'
+            echo "$assumptions_content"
+            echo '```'
+          fi
+        fi
+
+        # Inject pattern deviation findings for the cold reviewer to challenge
+        if [ -f "$EXPLAIN_DIR/conformance_findings.json" ]; then
+          local deviations_display
+          deviations_display=$(jq -r '
+            ([ (.deviations // [])[] |
+              (if .verdict == "revert" then
+                "- [REVERTED] " + .area + ": " + .action_taken
+              else
+                "- [KEPT] " + .area + ": " + .rationale + ". Challenge this if you disagree."
+              end)
+            ] | if length == 0 then "" else join("\n") end)
+          ' "$EXPLAIN_DIR/conformance_findings.json" 2>/dev/null) || deviations_display=""
+          if [ -n "$deviations_display" ]; then
+            echo ""
+            echo "**Pattern Deviations:**"
+            echo "$deviations_display"
+          fi
+        fi
+
+        # Inject vacuousness gate findings (CAP-VG-001) so the cold reviewer
+        # can challenge any survivor or weakly-covered line that auto-rewrite
+        # didn't fully resolve.
+        local vac_present
+        vac_present=$(jq -r '.semantic.vacuousness // empty' "$STATE_FILE" 2>/dev/null)
+        if [ -n "$vac_present" ] && [ "$vac_present" != "null" ]; then
+          echo ""
+          echo "**Vacuousness Gate Findings:**"
+          jq -r '
+            .semantic.vacuousness as $v |
+            "Pass 1 vacuous tests: " + (($v.pass_1.vacuous_tests // []) | length | tostring) +
+            (if (($v.pass_1.vacuous_tests // []) | length > 0) then
+              "\n" + ([ ($v.pass_1.vacuous_tests // [])[] | "  - " + (.file // "?") + ": " + (.reason // "vacuous") ] | join("\n"))
+            else "" end) + "\n" +
+            "Pass 2 semantic survivors: " + (($v.pass_2_semantic.survivors // []) | length | tostring) +
+            (if (($v.pass_2_semantic.survivors // []) | length > 0) then
+              "\n" + ([ ($v.pass_2_semantic.survivors // [])[] | "  - [" + (.category // "?") + "] " + (.file // "?") + ":" + ((.line // 0) | tostring) ] | join("\n"))
+            else "" end) + "\n" +
+            "Weakly-covered lines: " + (($v.pass_2_coverage.weakly_covered_lines // []) | length | tostring) +
+            (if (($v.pass_2_coverage.weakly_covered_lines // []) | length > 0) then
+              "\n" + ([ ($v.pass_2_coverage.weakly_covered_lines // [])[] | "  - " + (.file // "?") + ":" + ((.line // 0) | tostring) ] | join("\n"))
+            else "" end)
+          ' "$STATE_FILE" 2>/dev/null
+        fi
+      }
+      ;;
+
+    doc_update)
+      jq -r '
+        "## Session Context\n\n" +
+        "**Goal:** " + (.semantic.plan_intent // "(not extracted)") + "\n\n" +
+        "**Implementation:** " + (.semantic.implementation_summary // "(not extracted)") + "\n\n" +
+        "**Completed quality phases:** " +
+          ([ (.semantic.completed_quality_phases // [])[] ] | if length == 0 then "none" else join(", ") end) + "\n\n" +
+        "**Files changed:**\n" +
+          ([ (.deterministic.files_changed // [])[] | "- " + . ] | join("\n")) + "\n\n" +
+        "**Files created:**\n" +
+          ([ (.deterministic.files_created // [])[] | "- " + . ] | join("\n"))
+      ' "$STATE_FILE" 2>/dev/null || echo "## Session Context
+
+(state unavailable)"
+      ;;
+
+    final|*)
+      # Full state for summary generation or unknown phases
+      jq -r '
+        "## Session Summary\n\n" +
+        "**Goal:** " + (.semantic.plan_intent // "(not extracted)") + "\n" +
+        "**Governance:** " +
+          ([ (.semantic.governance_ids // [])[] ] | if length == 0 then "none" else join(", ") end) + "\n\n" +
+        "**Plan:**\n" +
+          ([ (.semantic.plan_checklist // [])[] | "- " + . ] | join("\n")) + "\n\n" +
+        "**Implementation:** " + (.semantic.implementation_summary // "(not extracted)") + "\n\n" +
+        "**Key decisions:**\n" +
+          ([ (.semantic.key_decisions // [])[] | "- " + .decision + ": " + .rationale ] | join("\n")) + "\n\n" +
+        "**Test results:** " + (.deterministic.test_results.final_status // "unknown") +
+          " after " + ((.deterministic.test_results.iterations_needed // 0) | tostring) + " iteration(s).\n" +
+        (.semantic.test_fix_summary // "") + "\n\n" +
+        "**Approach journal:**\n" +
+          ([ (.deterministic.approach_journal // [])[] |
+             "- Iteration " + (.iteration | tostring) + ": " + .summary +
+             " [error: " + .error_class + "]" ]
+           | if length == 0 then "(no iterations needed)" else join("\n") end) + "\n\n" +
+        "**Escalation:** " +
+          (if ((.deterministic.escalation.tier_reached // 0) > 1) then
+            "Reached tier " + ((.deterministic.escalation.tier_reached) | tostring) + ". " +
+            "Diagnosis: " + (.deterministic.escalation.diagnosis // "(none)") + ". " +
+            "Chosen alternative: " + (.deterministic.escalation.chosen // "none")
+          else "No escalation needed" end) + "\n\n" +
+        "**CI checks:** " + (.deterministic.ci_checks_results.final_status // "pending") +
+          " (auto-fixed: " +
+          ([ (.deterministic.ci_checks_results.auto_fixed // [])[] ] | if length == 0 then "none" else join(", ") end) +
+          ", Claude-fixed: " +
+          ([ (.deterministic.ci_checks_results.claude_fixed // [])[] ] | if length == 0 then "none" else join(", ") end) +
+          ")\n\n" +
+        "**Files changed:**\n" +
+          ([ (.deterministic.files_changed // [])[] | "- " + . ] | join("\n")) + "\n\n" +
+        "**Files created:**\n" +
+          ([ (.deterministic.files_created // [])[] | "- " + . ] | join("\n")) + "\n\n" +
+        "**Skill chain (code review + security + simplification):**\n" +
+          (if (.semantic.skill_chain_findings | type) == "object" then
+            "Code review issues fixed:\n" +
+              ([ (.semantic.skill_chain_findings.code_review_issues // [])[] | "- " + . ] | join("\n")) + "\n" +
+            "Security: " + (.semantic.skill_chain_findings.security_assessment // "(not captured)") + "\n" +
+            "Simplifications:\n" +
+              ([ (.semantic.skill_chain_findings.simplifications // [])[] | "- " + . ] | join("\n")) + "\n" +
+            "Verified clean:\n" +
+              ([ (.semantic.skill_chain_findings.verified_clean // [])[] | "- " + . ] | join("\n"))
+          else "(not captured)" end) + "\n\n" +
+        "**Pattern conformance:**\n" +
+          (if (.semantic.conformance_findings | type) == "object" then
+            "Reverted:\n" +
+              ([ (.semantic.conformance_findings.deviations // [])[] | select(.verdict == "revert") | "- " + .area + ": " + .action_taken ] | if length == 0 then "(none)\n" else join("\n") + "\n" end) +
+            "Kept (with PATTERN-DEVIATION comment):\n" +
+              ([ (.semantic.conformance_findings.deviations // [])[] | select(.verdict == "keep") | "- " + .area + ": " + .rationale ] | if length == 0 then "(none)" else join("\n") end)
+          else "(not captured)" end) + "\n\n" +
+        "**Fresh review findings:**\n" +
+          (if (.semantic.review_findings | type) == "object" then
+            "Issues fixed:\n" +
+              ([ (.semantic.review_findings.issues_fixed // [])[] | "- " + . ] | join("\n")) + "\n" +
+            "Warnings / known limitations:\n" +
+              ([ (.semantic.review_findings.warnings // [])[] | "- " + . ] | join("\n")) + "\n" +
+            "Approved files:\n" +
+              ([ (.semantic.review_findings.approved_files // [])[] | "- " + . ] | join("\n"))
+          else "(not captured)" end) + "\n\n" +
+        "**Documentation updates:**\n" +
+          (if (.semantic.doc_update_summary | type) == "object" then
+            "Updated:\n" +
+              ([ (.semantic.doc_update_summary.docs_updated // [])[] | "- " + .file + ": " + .changes ] | join("\n")) + "\n" +
+            "Unchanged:\n" +
+              ([ (.semantic.doc_update_summary.docs_unchanged // [])[] | "- " + . ] | join("\n"))
+          else "(not captured)" end)
+      ' "$STATE_FILE" 2>/dev/null || echo "## Session Summary
+
+(state unavailable)"
+      ;;
+  esac
+}
+
+# ─── Changed File Detection ──────────────────────────────────────────────────
+
+get_changed_files() {
+  if [ "$HAS_GIT" = false ]; then
+    log WARN "No git repo — cannot detect changed files."
+    return 0
+  fi
+  cd "$PROJECT_ROOT"
+
+  # Diff tracked files against the baseline commit captured at pipeline start.
+  # This covers committed + staged + unstaged changes made during this session,
+  # without picking up pre-existing dirty state from before the pipeline ran.
+  local tracked_changes=""
+  if [ -n "$BASELINE_COMMIT" ]; then
+    tracked_changes=$(git diff --name-only "$BASELINE_COMMIT" 2>/dev/null)
+  else
+    # No baseline (shouldn't happen) — fall back to unstaged + staged
+    tracked_changes=$(git diff --name-only 2>/dev/null; git diff --cached --name-only 2>/dev/null)
+  fi
+
+  # For untracked files: subtract the baseline snapshot so only files created
+  # during this session appear. Without this, every pre-existing untracked file
+  # (specs, skills/, data files) pollutes the list.
+  local current_untracked new_untracked=""
+  current_untracked=$(git ls-files --others --exclude-standard 2>/dev/null)
+  if [ -f "$BASELINE_FILE" ]; then
+    # comm requires sorted input; baseline file is already sorted
+    new_untracked=$(comm -23 <(echo "$current_untracked" | sort) <(sort "$BASELINE_FILE"))
+  else
+    new_untracked="$current_untracked"
+  fi
+
+  { echo "$tracked_changes"; echo "$new_untracked"; } | sed '/^$/d' | sort -u
+}
+
+# ─── Test Suite Infrastructure ───────────────────────────────────────────────
+#
+# Projects define test_suite_*() functions in .auto_claude.conf. The core
+# auto-discovers all of them, runs each independently, and reports per-suite
+# pass/fail. This gives targeted fix prompts (Claude knows which suite failed)
+# and loud failure on misconfiguration (wrong path shows the suite name).
+
+_discover_test_suites() {
+  declare -F | awk '{print $3}' | grep '^test_suite_' || true
+}
+
+# Per-suite exit codes and outputs, keyed by suite name.
+# Used by _diagnose_suite_failure to inspect individual failures.
+# Using declare -A inside a function scope to avoid set -u issues at top level.
+# Temp directory for per-suite outputs and exit codes (avoids associative arrays).
+_SUITE_TMP_DIR=""
+
+_suite_tmp_dir() {
+  if [ -z "$_SUITE_TMP_DIR" ] || [ ! -d "$_SUITE_TMP_DIR" ]; then
+    _SUITE_TMP_DIR=$(mktemp -d "${TMPDIR:-/tmp}/ac_suites.XXXXXX")
+  fi
+  echo "$_SUITE_TMP_DIR"
+}
+
+_get_suite_exit() {
+  local name="$1"
+  local f="$(_suite_tmp_dir)/${name}.exit"
+  [ -f "$f" ] && cat "$f" || echo "1"
+}
+
+_get_suite_output() {
+  local name="$1"
+  local f="$(_suite_tmp_dir)/${name}.out"
+  [ -f "$f" ] && cat "$f" || echo ""
+}
+
+_run_all_suites() {
+  # Re-source conf before each test run to pick up env var changes
+  # (e.g. PGHOST/PGPORT fixes added mid-run)
+  if [ -f "$CONF_FILE" ]; then
+    source "$CONF_FILE"
+  fi
+
+  local suites
+  suites=$(_discover_test_suites)
+
+  LAST_PASSED_SUITES=""
+  LAST_FAILED_SUITES=""
+  LAST_TEST_OUTPUT=""
+
+  local any_failed=0
+
+  for suite in $suites; do
+    local name="${suite#test_suite_}"
+
+    # Skip suites previously diagnosed as unfixable environment issues
+    local _skip_reason=""
+    if [ -n "$_ENV_SKIP_SUITES" ]; then
+      _skip_reason=$(echo "$_ENV_SKIP_SUITES" | tr ',' '\n' | grep "^${name}=" | head -1 | cut -d= -f2-)
+    fi
+    if [ -n "$_skip_reason" ]; then
+      log WARN "Suite ${name}: SKIPPED (env: ${_skip_reason})"
+      LAST_PASSED_SUITES+="${name} "
+      LAST_TEST_OUTPUT+="
+=== Suite: ${name} (SKIPPED — env issue: ${_skip_reason}) ==="
+      continue
+    fi
+
+    log INFO "Running test suite: ${name}..."
+    local suite_output suite_exit=0
+    local idle_timeout="${SUITE_IDLE_TIMEOUT:-0}"
+
+    if [ "$idle_timeout" -gt 0 ]; then
+      # Idle timeout: kill the suite if its output file hasn't grown in N seconds.
+      # This allows long-running suites that are actively producing output (e.g.
+      # 750 mocha tests) to complete, while killing suites that hang silently
+      # (e.g. waiting for a missing database, stuck compilation).
+      local outfile="$(_suite_tmp_dir)/${name}.running"
+      "$suite" > "$outfile" 2>&1 &
+      local suite_pid=$!
+      local idle_elapsed=0
+      local last_size=0
+
+      while kill -0 "$suite_pid" 2>/dev/null; do
+        sleep 2
+        local current_size
+        current_size=$(wc -c < "$outfile" 2>/dev/null || echo "0")
+        current_size="${current_size##* }"  # trim whitespace (macOS wc)
+
+        if [ "$current_size" -ne "$last_size" ]; then
+          # Output is growing — reset idle counter
+          idle_elapsed=0
+          last_size="$current_size"
+        else
+          idle_elapsed=$((idle_elapsed + 2))
+        fi
+
+        if [ $idle_elapsed -ge "$idle_timeout" ]; then
+          kill -9 "$suite_pid" 2>/dev/null
+          wait "$suite_pid" 2>/dev/null || true
+          suite_exit=124
+          suite_output=$(cat "$outfile" 2>/dev/null)
+          suite_output+=$'\n'"[auto_claude] Suite '${name}' killed — no output for ${idle_timeout}s (idle timeout)"
+          log WARN "Suite ${name}: IDLE TIMEOUT — no output for ${idle_timeout}s"
+          rm -f "$outfile"
+          break
+        fi
+      done
+
+      # Normal completion (process exited before timeout)
+      if [ $suite_exit -ne 124 ]; then
+        wait "$suite_pid" 2>/dev/null || suite_exit=$?
+        suite_output=$(cat "$outfile" 2>/dev/null)
+        rm -f "$outfile"
+      fi
+    else
+      suite_output=$("$suite" 2>&1) || suite_exit=$?
+    fi
+
+    # Store per-suite results in temp files (avoids associative array + set -u issues)
+    echo "$suite_exit" > "$(_suite_tmp_dir)/${name}.exit"
+    echo "$suite_output" > "$(_suite_tmp_dir)/${name}.out"
+
+    LAST_TEST_OUTPUT+="
+=== Suite: ${name} (exit ${suite_exit}) ===
+${suite_output}"
+
+    if [ $suite_exit -eq 0 ]; then
+      LAST_PASSED_SUITES+="${name} "
+      log OK "Suite ${name}: PASS"
+    else
+      LAST_FAILED_SUITES+="${name} "
+      log WARN "Suite ${name}: FAIL"
+      any_failed=1
+    fi
+  done
+
+  return $any_failed
+}
+
+# ─── Environment Diagnostic ──────────────────────────────────────────────────
+#
+# Before burning Claude iterations on test failures, check if the failure is
+# environmental (command not found, tool shadowing, missing database, missing
+# runtime). Environment issues can't be fixed by editing source code.
+#
+# _diagnose_suite_failure returns one of:
+#   "code"        — normal code failure, send to Claude
+#   "cmd_missing"  — binary not found (exit 127)
+#   "tool_shadow" — wrong binary found (e.g. Python dotenv vs Node dotenv-cli)
+#   "db_missing"  — database does not exist
+#   "env_missing" — runtime environment not active (devenv, nix, etc.)
+#   "timeout"     — suite idle-timed out (exit 124)
+#
+# _attempt_env_fix modifies the suite function in-memory to fix known patterns.
+# Fixes are logged to ENV_FIX_LOG so the user can make them permanent.
+
+ENV_FIX_LOG="${PROJECT_ROOT}/.auto_claude_env_fixes.log"
+
+# Suites that have been diagnosed as unfixable environment issues.
+# Comma-delimited "name=diagnosis" pairs. Using a flat string instead of
+# associative arrays because bash 3.x (macOS default) lacks them, and
+# bash 4.x+ with set -u treats unset keys as unbound variable errors.
+_ENV_SKIP_SUITES=""
+
+_diagnose_suite_failure() {
+  local name="$1" exit_code="$2" output="$3"
+  local diagnosis="code"
+
+  # Exit 124 = timeout (from timeout command or our background job killer)
+  if [ "$exit_code" -eq 124 ]; then
+    diagnosis="timeout"
+
+  # Exit 127 = command not found
+  elif [ "$exit_code" -eq 127 ]; then
+    diagnosis="cmd_missing"
+
+  # Database does not exist (PostgreSQL, MySQL, SQLite patterns)
+  elif echo "$output" | grep -qiE '(database "?[a-z_]+"? does not exist|Unknown database|no such table|relation .* does not exist.*CREATE)'; then
+    diagnosis="db_missing"
+
+  # Tool shadowing: Python dotenv intercepting Node dotenv-cli
+  # Python's dotenv treats -e as --export (boolean), not env file path
+  elif echo "$output" | grep -qiE '(python.*dotenv|dotenv.*usage:.*\[-e\]|unrecognized arguments.*\.env)'; then
+    diagnosis="tool_shadow"
+
+  # devenv / nix shell not active (multiple missing commands, or specific markers)
+  elif [ "$exit_code" -eq 127 ] || echo "$output" | grep -qiE '(devenv.*not found|nix.*not found|elixir.*not found|mix.*not found|erl.*not found)'; then
+    # Strengthen: if we see the binary name in the "not found" message
+    if echo "$output" | grep -qiE '(command not found|No such file or directory)'; then
+      diagnosis="cmd_missing"
+    fi
+  fi
+
+  echo "$diagnosis"
+}
+
+_attempt_env_fix() {
+  local name="$1" diagnosis="$2" output="$3"
+  local fixed=false
+  local fix_description=""
+
+  case "$diagnosis" in
+    cmd_missing)
+      # Extract the missing command name from output
+      local missing_cmd=""
+      missing_cmd=$(echo "$output" | grep -oE '[a-z_-]+: (command )?not found' | head -1 | awk -F: '{print $1}')
+      [ -z "$missing_cmd" ] && missing_cmd=$(echo "$output" | grep -oE 'No such file or directory.*?([a-z_-]+)' | head -1 | awk '{print $NF}')
+
+      if [ -z "$missing_cmd" ]; then
+        log WARN "env_fix: Could not extract missing command name from output"
+        return 1
+      fi
+
+      log INFO "env_fix: Looking for '${missing_cmd}' in common locations..."
+
+      # Search common locations
+      local found_path=""
+      local search_dirs=(
+        "$HOME/bin"
+        "${PROJECT_ROOT}/node_modules/.bin"
+        "${PROJECT_ROOT}/.devenv/profile/bin"
+        "/usr/local/bin"
+      )
+
+      for dir in "${search_dirs[@]}"; do
+        if [ -x "${dir}/${missing_cmd}" ]; then
+          found_path="${dir}/${missing_cmd}"
+          break
+        fi
+      done
+
+      # Also try the user's interactive shell PATH (zsh likely has more)
+      if [ -z "$found_path" ]; then
+        found_path=$(zsh -ilc "command -v ${missing_cmd}" 2>/dev/null) || true
+      fi
+
+      if [ -n "$found_path" ]; then
+        local found_dir
+        found_dir=$(dirname "$found_path")
+        fix_description="Prepended '${found_dir}' to PATH for '${missing_cmd}' (found at ${found_path})"
+
+        # Redefine the test suite function to prepend PATH
+        local suite_fn="test_suite_${name}"
+        local original_body
+        original_body=$(declare -f "$suite_fn" | tail -n +3 | head -n -1)
+
+        eval "${suite_fn}() {
+          export PATH=\"${found_dir}:\$PATH\"
+          ${original_body}
+        }"
+
+        fixed=true
+      else
+        log WARN "env_fix: '${missing_cmd}' not found in any standard location"
+        fix_description="Command '${missing_cmd}' not found — requires manual environment setup (e.g. devenv shell, nvm use, etc.)"
+      fi
+      ;;
+
+    tool_shadow)
+      # Specific fix: Python dotenv shadowing Node dotenv-cli
+      local suite_fn="test_suite_${name}"
+      local original_body
+      original_body=$(declare -f "$suite_fn" | tail -n +3 | head -n -1)
+
+      # Prepend node_modules/.bin to ensure Node's dotenv-cli wins
+      if [ -d "${PROJECT_ROOT}/node_modules/.bin" ]; then
+        fix_description="Prepended node_modules/.bin to PATH to resolve dotenv-cli/python-dotenv conflict"
+
+        eval "${suite_fn}() {
+          export PATH=\"${PROJECT_ROOT}/node_modules/.bin:\$PATH\"
+          ${original_body}
+        }"
+
+        fixed=true
+      else
+        fix_description="Tool shadowing detected but no node_modules/.bin found"
+      fi
+      ;;
+
+    db_missing)
+      # Can't auto-fix — database setup is a manual prerequisite
+      local db_name=""
+      db_name=$(echo "$output" | grep -oE 'database "?[a-z_]+"?' | head -1 | tr -d '"')
+      fix_description="Database '${db_name}' does not exist — requires manual setup (e.g. createdb, mix ecto.create, prisma migrate)"
+      ;;
+
+    env_missing)
+      fix_description="Runtime environment not active — requires manual setup (e.g. devenv shell, nix develop)"
+      ;;
+
+    timeout)
+      fix_description="Suite produced no output for ${SUITE_IDLE_TIMEOUT:-120}s (idle timeout) — likely hanging DB connection, stuck compilation, or missing runtime environment"
+      ;;
+  esac
+
+  # Log the fix/skip for future reference
+  local timestamp
+  timestamp=$(date '+%Y-%m-%d %H:%M:%S')
+  {
+    echo "[$timestamp] Suite: ${name} | Diagnosis: ${diagnosis} | Fixed: ${fixed}"
+    echo "  ${fix_description}"
+    if [ "$fixed" = true ]; then
+      echo "  To make permanent, update .auto_claude.conf:"
+      case "$diagnosis" in
+        cmd_missing)
+          echo "    Add to test_suite_${name}(): export PATH=\"<path>:\$PATH\""
+          ;;
+        tool_shadow)
+          echo "    Add to test_suite_${name}(): export PATH=\"\${PROJECT_ROOT}/node_modules/.bin:\$PATH\""
+          ;;
+      esac
+    fi
+    echo ""
+  } >> "$ENV_FIX_LOG"
+
+  if [ "$fixed" = true ]; then
+    log OK "env_fix: ${fix_description}"
+    return 0
+  else
+    log WARN "env_fix: ${fix_description}"
+    return 1
+  fi
+}
+
+# ─── CI Check Infrastructure ─────────────────────────────────────────────────
+#
+# Projects define ci_check_*() and optional ci_fix_*() functions in
+# .auto_claude.conf. If none are defined, _auto_discover_ci_checks reads
+# package.json and synthesises them. The ci_checks phase runs each check,
+# auto-fixes what it can, and sends unfixable issues to Claude.
+#
+# Convention:
+#   ci_check_<name>()  — exit 0 = pass, non-zero = fail. Output goes to stdout.
+#   ci_fix_<name>()    — auto-fix command. If absent, failures go to Claude.
+
+_discover_ci_checks() {
+  declare -F | awk '{print $3}' | grep '^ci_check_' || true
+}
+
+_has_ci_fix() {
+  local name="$1"
+  declare -F "ci_fix_${name}" &>/dev/null
+}
+
+# ─── CI Discovery Adapters ───────────────────────────────────────────────────
+#
+# Each adapter inspects a project manifest and synthesises ci_check_*/ci_fix_*
+# functions if it recognises the project type. Adapters are tried in order by
+# _run_discovery_adapters — the first one to populate checks wins.
+#
+# Port contract (unchanged):
+#   ci_check_<n>()  — exit 0 = pass, non-zero = fail
+#   ci_fix_<n>()    — auto-fix; absence means Claude-fixable
+#
+# To add a new adapter (e.g. pyproject.toml, Makefile), define a function
+# named _ci_adapter_<name>() in .auto_claude.conf. It will be auto-discovered
+# and run before the built-in adapters.
+
+# Built-in adapter: package.json (npm/Node projects)
+_ci_adapter_package_json() {
+  local pkg="${PROJECT_ROOT}/package.json"
+  [ -f "$pkg" ] || return 0
+
+  local scripts
+  scripts=$(jq -r '.scripts // {} | keys[]' "$pkg" 2>/dev/null) || return 0
+
+  # Prettier / format check
+  if echo "$scripts" | grep -qx 'prettier-check'; then
+    eval 'ci_check_format() { cd "$PROJECT_ROOT" && npm run prettier-check 2>&1; }'
+    if echo "$scripts" | grep -qx 'prettier-fix'; then
+      eval 'ci_fix_format() { cd "$PROJECT_ROOT" && npm run prettier-fix 2>&1; }'
+    else
+      eval 'ci_fix_format() { cd "$PROJECT_ROOT" && npx prettier --write . 2>&1; }'
+    fi
+  elif echo "$scripts" | grep -qx 'format:check'; then
+    eval 'ci_check_format() { cd "$PROJECT_ROOT" && npm run format:check 2>&1; }'
+    if echo "$scripts" | grep -qx 'format'; then
+      eval 'ci_fix_format() { cd "$PROJECT_ROOT" && npm run format 2>&1; }'
+    fi
+  fi
+
+  # Lint
+  if echo "$scripts" | grep -qx 'lint'; then
+    eval 'ci_check_lint() { cd "$PROJECT_ROOT" && npm run lint 2>&1; }'
+    if echo "$scripts" | grep -qx 'lint:fix'; then
+      eval 'ci_fix_lint() { cd "$PROJECT_ROOT" && npm run lint:fix 2>&1; }'
+    else
+      eval 'ci_fix_lint() { cd "$PROJECT_ROOT" && npm run lint -- --fix 2>&1; }'
+    fi
+  fi
+
+  # Type checking — explicit scripts first, then devDependencies fallback
+  local tc_script=""
+  for candidate in typecheck type-check tsc; do
+    if echo "$scripts" | grep -qx "$candidate"; then
+      tc_script="$candidate"
+      break
+    fi
+  done
+
+  if [ -n "$tc_script" ]; then
+    eval "ci_check_types() { cd \"\$PROJECT_ROOT\" && npm run $tc_script 2>&1; }"
+  elif jq -e '.devDependencies.typescript // .dependencies.typescript' "$pkg" &>/dev/null; then
+    eval 'ci_check_types() { cd "$PROJECT_ROOT" && npx tsc --noEmit 2>&1; }'
+  fi
+  # No ci_fix_types — type errors go to Claude
+}
+
+# Dispatcher — runs conf-defined adapters first, then built-ins.
+# Stops as soon as any adapter populates ci_check_* functions.
+# Skips entirely if conf already defined ci_check_* functions directly.
+#
+# To register a custom adapter in .auto_claude.conf:
+#   _ci_adapter_mystack() { ... define ci_check_*/ci_fix_* ... }
+# It will be discovered automatically and run before the built-ins.
+_auto_discover_ci_checks() {
+  # Skip if conf defined ci_check_* functions directly
+  if [ -n "$(_discover_ci_checks)" ]; then
+    return 0
+  fi
+
+  # Discover and run conf-defined adapters first (_ci_adapter_* functions
+  # other than the built-in _ci_adapter_package_json)
+  local conf_adapters
+  conf_adapters=$(declare -F | awk '{print $3}' | grep '^_ci_adapter_' | grep -v '_ci_adapter_package_json' || true)
+  for adapter in $conf_adapters; do
+    log INFO "Running CI adapter: ${adapter}..."
+    "$adapter"
+    if [ -n "$(_discover_ci_checks)" ]; then
+      log INFO "CI checks populated by ${adapter}"
+      return 0
+    fi
+  done
+
+  # Fall back to built-in adapters
+  log INFO "Running built-in CI adapter: package.json..."
+  _ci_adapter_package_json
+}
+
+# ─── Default Hooks ───────────────────────────────────────────────────────────
+
+# Default long-file finder — searches PROJECT_ROOT for source file extensions
+# (configured via SOURCE_FILE_GLOBS), excluding tests, node_modules, and dist.
+# Projects can override by defining project_find_long_files() in .auto_claude.conf.
+_default_find_long_files() {
+  local threshold="$1"
+
+  # Build find -name arguments from SOURCE_FILE_GLOBS array
+  local -a find_args=("$PROJECT_ROOT" "-type" "f" "(")
+  local first=true
+  for glob in "${SOURCE_FILE_GLOBS[@]}"; do
+    if [ "$first" = true ]; then
+      first=false
+    else
+      find_args+=("-o")
+    fi
+    find_args+=("-name" "$glob")
+  done
+  find_args+=(")"
+    "!" "-name" "*.test.*"
+    "!" "-name" "*.spec.*"
+    "!" "-name" "test_*"
+    "!" "-path" "*/node_modules/*"
+    "!" "-path" "*/__pycache__/*"
+    "!" "-path" "*/dist/*"
+  )
+
+  find "${find_args[@]}" -exec sh -c \
+    'lines=$(wc -l < "$1"); if [ "$lines" -gt '"$threshold"' ]; then echo "$lines $1"; fi' _ {} \; \
+    | sort -rn
+}
+
+# Dispatcher — uses project hook if defined, otherwise the default.
+_find_long_files() {
+  if declare -F project_find_long_files &>/dev/null; then
+    project_find_long_files "$@"
+  else
+    _default_find_long_files "$@"
+  fi
+}
+
+# Filter _find_long_files output to only include session-changed files.
+# Without this, LOC enforcement loops forever on pre-existing long files
+# that the pipeline didn't create — Claude correctly refuses to touch them,
+# nothing changes, and the loop repeats until MAX_REFACTOR_ROUNDS.
+_filter_to_changed() {
+  local changed="$1"
+  [ -z "$changed" ] && return
+  while IFS= read -r line; do
+    [ -z "$line" ] && continue
+    local fpath
+    fpath="$(echo "$line" | awk '{print $2}')"
+    local relpath="${fpath#"$PROJECT_ROOT"/}"
+    if echo "$changed" | grep -qxF "$relpath"; then
+      echo "$line"
+    fi
+  done
+}
+
+# ─── Phase Functions ─────────────────────────────────────────────────────────
+#
+# Authoring phases (plan, implement, test_fix) use run_claude (--continue)
+# to share a single conversation with full context.
+#
+# Quality phases (skill_chain onward) use run_claude_fresh with a context pack
+# for their first call, then run_claude (--continue) for subsequent calls
+# within the same phase. Each quality phase starts a new conversation.
+
+phase_plan() {
+  if [ ! -f "$SPEC_FILE" ]; then
+    log ERROR "Spec file not found: $SPEC_FILE"
+    exit 1
+  fi
+
+  local spec_content
+  spec_content="$(cat "$SPEC_FILE")"
+
+  local ownership_context=""
+  ownership_context=$(_build_ownership_context)
+
+  local plan_prompt="You are working on the ${PROJECT_NAME} project.
+
+${PLAN_CONTEXT:+${PLAN_CONTEXT}
+
+}${ownership_context:+${ownership_context}
+
+}Read this feature spec and create a detailed implementation plan:
+
+---
+${spec_content}
+---
+
+Your plan MUST:
+1. List every file to create or modify
+2. Ensure every change is testable
+3. Identify what can be implemented in parallel vs what must be sequential
+
+Output the plan as a numbered checklist."
+
+  run_claude "$plan_prompt"
+  log OK "Planning complete"
+}
+
+phase_decisions() {
+  if [ "${EXPLAIN_PHASES:-true}" != "true" ]; then
+    log INFO "Explainability disabled — skipping decisions manifest"
+    return 0
+  fi
+
+  _ensure_explain_dir
+
+  # Build artifact context if available
+  local artifact_prompt=""
+  if [ "$HAS_ARTIFACTS" = true ]; then
+    local artifact_context
+    artifact_context=$(_filter_artifacts_for_spec)
+    if [ -n "$artifact_context" ]; then
+      artifact_prompt="Before making decisions, review these structural facts about the entities you'll be working with:
+
+${artifact_context}
+
+Factor these into your decisions. If your planned approach conflicts with any structural fact, flag it as a risk.
+
+"
+    fi
+  fi
+
+  # Check for assumptions from previous deliverables (multi-deliverable support)
+  local prior_assumptions=""
+  if [ -f "$EXPLAIN_DIR/assumptions.json" ]; then
+    local assumptions_content
+    assumptions_content=$(cat "$EXPLAIN_DIR/assumptions.json" 2>/dev/null)
+    if [ -n "$assumptions_content" ] && [ "$assumptions_content" != "[]" ] && [ "$assumptions_content" != "null" ]; then
+      prior_assumptions="The following assumptions were made in earlier deliverables.
+If your implementation depends on any of these, validate or challenge them:
+
+\`\`\`json
+${assumptions_content}
+\`\`\`
+
+"
+    fi
+  fi
+
+  run_claude "${artifact_prompt}${prior_assumptions}Before implementing, analyse each deliverable and emit a decisions manifest.
+For each deliverable, identify the key technical choices you'll make.
+
+Output ONLY valid JSON (no markdown fences, no commentary before or after):
+{
+  \"deliverables\": [
+    {
+      \"id\": \"D1\",
+      \"title\": \"...\",
+      \"decisions\": [
+        {
+          \"id\": \"D1-001\",
+          \"category\": \"data_source|pattern|module|dependency|api\",
+          \"choice\": \"What you chose to do\",
+          \"rationale\": \"Why you chose it\",
+          \"assumption\": \"What must be true for this choice to be correct\",
+          \"alternatives_considered\": [\"Other approach you rejected and why\"],
+          \"risk\": \"What could go wrong if the assumption is wrong\"
+        }
+      ]
+    }
+  ]
+}"
+
+  # Parse and save
+  local parsed
+  if parsed=$(_extract_json_from_response); then
+    if [ -n "$parsed" ]; then
+      echo "$parsed" > "$EXPLAIN_DIR/decisions.json"
+      _jq_update --argjson d "$parsed" '.semantic.decisions_manifest = $d'
+      log OK "Decisions manifest saved to $EXPLAIN_DIR/decisions.json"
+    else
+      log WARN "Could not parse decisions manifest — continuing without it"
+    fi
+  else
+    log WARN "Could not parse decisions manifest — continuing without it"
+  fi
+
+  # Optional human gate
+  if [ "${DECISIONS_REVIEW:-false}" = "true" ]; then
+    log INFO "DECISIONS_REVIEW enabled — review decisions at: $EXPLAIN_DIR/decisions.json"
+    log INFO "Press Enter to continue, or Ctrl+C to abort..."
+    read -r
+  fi
+}
+
+phase_test_intent() {
+  if [ "${TDD_ENABLED}" != "true" ]; then
+    log INFO "TDD disabled — skipping test_intent phase"
+    return 0
+  fi
+
+  if [ ! -f "$SPEC_FILE" ]; then
+    log WARN "No spec file — skipping test_intent phase"
+    return 0
+  fi
+
+  local spec_content
+  spec_content="$(cat "$SPEC_FILE")"
+
+  # Read decisions manifest if available
+  local decisions_section=""
+  local decisions_raw
+  decisions_raw=$(_state_get '.semantic.decisions_manifest // empty')
+  if [ -n "$decisions_raw" ] && [ "$decisions_raw" != "null" ]; then
+    local formatted
+    formatted=$(echo "$decisions_raw" | jq -r '
+      [ (.deliverables // [])[] |
+        .title + ":\n" +
+        ([ (.decisions // [])[] | "  - " + .choice + " (" + .rationale + ")" ] | join("\n"))
+      ] | join("\n\n")
+    ' 2>/dev/null) || formatted=""
+    if [ -n "$formatted" ]; then
+      decisions_section="DECISIONS:
+${formatted}
+
+"
+    fi
+  fi
+
+  run_claude "You have a plan and decisions. Before implementing, write TESTS ONLY that
+encode the acceptance criteria from the spec.
+
+SPEC:
+${spec_content}
+
+${decisions_section}Write tests for these layers: ${TDD_LAYERS}
+
+Rules:
+- Write ONLY test files — no implementation code
+- Each test must have a descriptive name that states the intent
+  (e.g. \"should return only NG122 recommendations when filtered to lung cancer guideline\")
+- Each test must assert a specific expected behaviour
+- Tests WILL fail — they test unimplemented code. That is correct.
+- Do not introduce new testing patterns, unless the existing patterns
+  cannot express the requirement. If you must deviate, add a comment
+  explaining why.
+- Match the test structure, assertion style, and file organization
+  of existing tests in the project
+
+For each layer in ${TDD_LAYERS}:
+  unit — test individual functions/modules in isolation
+  integration — test cross-module interactions (adapters, service composition)
+  component — test React component behaviour (render + interact)
+  e2e — test user workflows via Playwright (1-2 tests max, golden path only)
+
+After writing all tests, output a JSON intent map.
+Output ONLY valid JSON (no markdown fences, no commentary):
+{
+  \"intent_map\": [
+    {
+      \"test_file\": \"relative/path/to/test.ts\",
+      \"layer\": \"unit|integration|component|e2e\",
+      \"deliverable\": \"D1|D2|...\",
+      \"intents\": [
+        {
+          \"test_name\": \"descriptive test name\",
+          \"expected_behaviour\": \"1 sentence of what this test verifies\",
+          \"assertion_type\": \"equality|contains|throws|renders|navigates\",
+          \"key_assertion\": \"the core expect() or assertion line\"
+        }
+      ]
+    }
+  ]
+}"
+
+  # Parse the intent map from Claude's response
+  local parsed=""
+  if parsed=$(_extract_json_from_response); then
+    if [ -n "$parsed" ]; then
+      _jq_update --argjson m "$parsed" '.semantic.intent_map = ($m.intent_map // $m)'
+      _ensure_explain_dir
+      echo "$parsed" > "$EXPLAIN_DIR/intent_map.json"
+      log OK "Intent map saved to state and $EXPLAIN_DIR/intent_map.json"
+
+      # Persist the test files this phase introduced so the vacuousness Pass 1
+      # gate (CAP-VG-001) can scope its run to just the new tests. Handles
+      # both shapes Claude might emit: {intent_map:[...]} or [...] directly.
+      local _intent_files
+      _intent_files=$(echo "$parsed" | jq -c \
+        'if type=="object" then (.intent_map // []) else . end
+         | [.[]?.test_file // empty | select(. != null)]' \
+        2>/dev/null || echo '[]')
+      if [ -n "$_intent_files" ] && [ "$_intent_files" != "null" ]; then
+        _jq_update --argjson f "$_intent_files" \
+          '.deterministic.test_intent.files_added = $f'
+      fi
+      unset _intent_files
+    else
+      log WARN "Could not parse intent map — tests were written but no structured map available"
+    fi
+  else
+    log WARN "Could not parse intent map — tests were written but no structured map available"
+  fi
+
+  # ── Red-phase verification: confirm new tests fail (expected before implementation) ──
+  log INFO "Red-phase verification: confirming new tests fail..."
+  local red_exit=0
+  _run_all_suites || red_exit=$?
+
+  if [ $red_exit -eq 0 ]; then
+    log WARN "All tests pass before implementation. Either the feature already exists or tests are vacuous. Review intent_map."
+    _jq_update --arg s "warning_all_pass" '.deterministic.tdd_status = $s'
+  else
+    # Check for syntax/compilation errors vs expected test failures
+    if echo "$LAST_TEST_OUTPUT" | grep -qiE 'SyntaxError|ParseError|cannot find module|compilation failed'; then
+      log WARN "Tests have syntax/parse errors — sending to Claude for one fix attempt"
+      local syntax_output
+      syntax_output=$(echo "$LAST_TEST_OUTPUT" | tail -n 200)
+      run_claude "The test files you just wrote have syntax or compilation errors. Fix them.
+Do NOT write implementation code — only fix the test file errors.
+
+Errors:
+\`\`\`
+${syntax_output}
+\`\`\`"
+      _jq_update --arg s "red_fixed_syntax" '.deterministic.tdd_status = $s'
+    else
+      log OK "Red-phase verified: new tests fail as expected"
+      _jq_update --arg s "red_verified" '.deterministic.tdd_status = $s'
+    fi
+  fi
+}
+
+# ─── Vacuousness Pass 1 — TDD-ordering gate (Gate 1) ─────────────────────────
+# Runs after test_intent, before pattern_baseline. Cheap: re-runs the new
+# tests against the codebase BEFORE implement has produced its diff. Tests
+# that pass here assert something already true → vacuous.
+phase_vacuousness_pass_1() {
+  _ensure_explain_dir
+
+  # Resolve test files: prefer state-supplied list (D2-002), fall back to none.
+  local files_added_json files_filter=""
+  files_added_json=$(_state_get '.deterministic.test_intent.files_added // []')
+  if [ -n "$files_added_json" ] && [ "$files_added_json" != "null" ]; then
+    files_filter=$(echo "$files_added_json" | jq -r '. | join("\n")' 2>/dev/null || echo "")
+  fi
+
+  if [ -z "$files_filter" ]; then
+    log INFO "No test_intent files_added in state — skipping vacuousness Pass 1"
+    echo '{"vacuous_tests": [], "checked_count": 0}' > "$EXPLAIN_DIR/vacuousness_pass_1.json"
+    _jq_update --argjson v '{"vacuous_tests": [], "checked_count": 0}' \
+      '.semantic.vacuousness.pass_1 = $v'
+    return 0
+  fi
+
+  local attempt=0
+  local retry_limit="${VACUOUSNESS_RETRY_LIMIT:-2}"
+  local vacuous_json='{"vacuous_tests": [], "checked_count": 0}'
+
+  local file_count
+  file_count=$(echo "$files_filter" | grep -c .)
+
+  while :; do
+    # A006 contract: save and restore caller's LAST_* globals around the call.
+    local _saved_passed="${LAST_PASSED_SUITES:-}"
+    local _saved_failed="${LAST_FAILED_SUITES:-}"
+    local _saved_output="${LAST_TEST_OUTPUT:-}"
+
+    # SUITE_FILE_FILTER is exported as a forward-looking contract: a
+    # filter-aware _run_all_suites would scope the run to just the new test
+    # files. Current _run_all_suites ignores it, so in production the gate
+    # runs the full suite — still useful: when all suites are green
+    # pre-impl, the new test must be vacuous (a real TDD-red would fail at
+    # least its own bucket). The Pass 1 unit tests exercise the filtered
+    # path directly via stubs.
+    local _saved_filter="${SUITE_FILE_FILTER:-}"
+    SUITE_FILE_FILTER="$files_filter"
+
+    # Use the suite-level rc, NOT the populated-suite list. _run_all_suites
+    # returns 0 only when every discovered suite passes; non-zero when at
+    # least one fails. In production LAST_PASSED_SUITES contains every
+    # always-green suite (lint, build, type-check, …), so reading it as the
+    # signal would mark every run vacuous. The rc is the right primitive:
+    # all-green pre-impl ⇒ the new test does not assert on missing impl.
+    local rc=0
+    _run_all_suites || rc=$?
+    local passed_list="${LAST_PASSED_SUITES:-}"
+
+    SUITE_FILE_FILTER="$_saved_filter"
+    LAST_PASSED_SUITES="$_saved_passed"
+    LAST_FAILED_SUITES="$_saved_failed"
+    LAST_TEST_OUTPUT="$_saved_output"
+
+    if [ "$rc" -ne 0 ]; then
+      log OK "Vacuousness Pass 1: TDD-red verified (${file_count} test file(s) failing as expected)"
+      vacuous_json=$(jq -n --argjson c "$file_count" '{vacuous_tests: [], checked_count: $c}')
+      echo "$vacuous_json" > "$EXPLAIN_DIR/vacuousness_pass_1.json"
+      _jq_update --argjson v "$vacuous_json" '.semantic.vacuousness.pass_1 = $v'
+      return 0
+    fi
+
+    log WARN "Vacuousness Pass 1: all suites passed pre-implementation — new test files appear vacuous (passed suites: ${passed_list})"
+    local files_arr
+    files_arr=$(printf '%s' "$files_filter" | jq -R . | jq -s -c 'map(select(length > 0))' 2>/dev/null || echo '[]')
+    vacuous_json=$(jq -n --argjson f "$files_arr" \
+      '{vacuous_tests: ($f | map({file: ., reason: "passed before implementation"})), checked_count: ($f | length)}')
+    echo "$vacuous_json" > "$EXPLAIN_DIR/vacuousness_pass_1.json"
+    _jq_update --argjson v "$vacuous_json" '.semantic.vacuousness.pass_1 = $v'
+
+    if [ "${AUTO_REWRITE_VACUOUS:-0}" != "1" ]; then
+      log ERROR "Vacuousness Pass 1: hard-fail (AUTO_REWRITE_VACUOUS=0)"
+      return 1
+    fi
+
+    attempt=$((attempt + 1))
+    if [ "$attempt" -gt "$retry_limit" ]; then
+      log ERROR "Vacuousness Pass 1: auto-rewrite exhausted ${retry_limit} retries — hard-fail"
+      return 1
+    fi
+
+    log INFO "Vacuousness Pass 1: auto-rewrite attempt ${attempt}/${retry_limit}"
+    run_claude "The following test(s) passed BEFORE the implementation phase has run, which means they assert on behaviour that is already true and so do not test the new feature: ${passed_list}.
+
+Rewrite these tests so they assert on observable side-effects of the not-yet-written implementation (row counts, exact return values, external-call invocations). The rewritten tests MUST fail when run against the current codebase (TDD-red), and pass only once the implementation phase produces the real behaviour.
+
+Do not modify any source file under lib/ or src/ — only the test files."
+  done
+}
+
+phase_pattern_baseline() {
+  if [ "${PATTERN_CONFORMANCE}" != "true" ]; then
+    log INFO "Pattern conformance disabled — skipping pattern_baseline phase"
+    return 0
+  fi
+
+  run_claude "Before implementing, catalogue the coding patterns in the areas you're about to change.
+Read the files that are adjacent to or imported by the files listed in your plan.
+
+For each pattern you observe, note:
+- What area it governs (error handling, state management, test structure, etc.)
+- Which files demonstrate it
+- How strong it is: \"universal\" (every instance), \"strong\" (most instances),
+  \"weak\" (a few instances), \"single\" (one instance — barely a pattern)
+
+Also scan for existing PATTERN-DEVIATION comments — these are prior decisions
+to intentionally deviate. Note them so you don't re-litigate them during implementation.
+
+Output ONLY valid JSON (no markdown fences, no commentary):
+{
+  \"patterns\": [
+    {
+      \"id\": \"P001\",
+      \"area\": \"description of what this pattern governs\",
+      \"files_observed\": [\"file1.ts\", \"file2.ts\"],
+      \"pattern\": \"description of the pattern\",
+      \"strength\": \"universal|strong|weak|single\",
+      \"occurrences\": 3
+    }
+  ],
+  \"existing_deviations\": [
+    {
+      \"file\": \"path/to/file.ts\",
+      \"line\": 42,
+      \"comment\": \"the PATTERN-DEVIATION comment text\",
+      \"pattern_area\": \"what pattern it deviates from\"
+    }
+  ]
+}"
+
+  local parsed=""
+  if parsed=$(_extract_json_from_response); then
+    if [ -n "$parsed" ]; then
+      _jq_update --argjson p "$parsed" '.semantic.pattern_baseline = $p'
+      _ensure_explain_dir
+      echo "$parsed" > "$EXPLAIN_DIR/pattern_baseline.json"
+      log OK "Pattern baseline saved to state and $EXPLAIN_DIR/pattern_baseline.json"
+    else
+      log WARN "Could not parse pattern baseline — conformance review will skip"
+    fi
+  else
+    log WARN "Could not parse pattern baseline — conformance review will skip"
+  fi
+}
+
+phase_implement() {
+  local ownership_context=""
+  ownership_context=$(_build_ownership_context)
+
+  # If TDD is enabled and we have an intent map, use the TDD-aware prompt
+  local intent_map=""
+  intent_map=$(_state_get '.semantic.intent_map // empty')
+
+  if [ "${TDD_ENABLED}" = "true" ] && [ -n "$intent_map" ] && [ "$intent_map" != "null" ]; then
+    local formatted_intents
+    formatted_intents=$(echo "$intent_map" | jq -r '
+      [ .[] |
+        "## " + .test_file + " (" + .layer + ")\n" +
+        ([ .intents[]? |
+          "- " + .test_name + ": " + .expected_behaviour
+        ] | join("\n"))
+      ] | join("\n\n")
+    ' 2>/dev/null) || formatted_intents=""
+
+    run_claude "${ownership_context:+${ownership_context}
+
+}Tests have been written that encode the acceptance criteria. Your job is to
+make them pass.
+
+INTENT MAP (what the tests expect):
+${formatted_intents}
+
+Implement all changes now. Make every failing test pass.
+Do NOT modify the test expectations — if a test seems wrong relative
+to the spec, flag it as a comment but implement to the spec.
+Commit nothing — just write the code."
+  else
+    # Original prompt — used when TDD_ENABLED=false or no intent map
+    run_claude "${ownership_context:+${ownership_context}
+
+}Execute the implementation plan you created in the previous step.
+Implement all changes now. Follow the plan exactly.
+Write tests alongside implementation.
+Commit nothing — just write the code."
+  fi
+
+  log OK "Implementation complete"
+}
+
+phase_test_fix() {
+  log INFO "Test-fix loop (max ${MAX_TEST_ITERATIONS} iterations)"
+
+  # ── Pre-flight: diagnose environment issues before burning iterations ──
+  # Run suites once, check for env issues, attempt fixes, skip unfixable.
+  local preflight_exit=0
+  _run_all_suites || preflight_exit=$?
+
+  if [ $preflight_exit -eq 0 ]; then
+    log OK "All tests pass on pre-flight"
+    _update_test_results "pass" "0"
+    _extract_coverage_map || true
+    return 0
+  fi
+
+  # Diagnose each failed suite
+  local env_fixed_any=false
+  local all_env_skipped=true
+
+  for name in $LAST_FAILED_SUITES; do
+    local exit_code
+    exit_code=$(_get_suite_exit "$name")
+    local output
+    output=$(_get_suite_output "$name")
+    local diagnosis
+    diagnosis=$(_diagnose_suite_failure "$name" "$exit_code" "$output")
+
+    if [ "$diagnosis" = "code" ]; then
+      all_env_skipped=false
+      continue
+    fi
+
+    log WARN "Suite ${name}: diagnosed as '${diagnosis}' (not a code issue)"
+
+    # Attempt auto-fix
+    if _attempt_env_fix "$name" "$diagnosis" "$output"; then
+      env_fixed_any=true
+      log INFO "Re-running suite ${name} after env fix..."
+
+      # Re-run just this suite to verify the fix
+      local recheck_output recheck_exit=0
+      recheck_output=$("test_suite_${name}" 2>&1) || recheck_exit=$?
+
+      if [ $recheck_exit -eq 0 ]; then
+        log OK "Suite ${name}: PASS after env fix"
+        # Update tracking — move from failed to passed
+        LAST_FAILED_SUITES="${LAST_FAILED_SUITES//${name} /}"
+        LAST_PASSED_SUITES+="${name} "
+      else
+        # Fix didn't work — re-diagnose
+        local re_diagnosis
+        re_diagnosis=$(_diagnose_suite_failure "$name" "$recheck_exit" "$recheck_output")
+        if [ "$re_diagnosis" != "code" ]; then
+          log WARN "Suite ${name}: env fix did not resolve '${re_diagnosis}' — skipping suite"
+          _ENV_SKIP_SUITES="${_ENV_SKIP_SUITES:+${_ENV_SKIP_SUITES},}${name}=${re_diagnosis}"
+          LAST_FAILED_SUITES="${LAST_FAILED_SUITES//${name} /}"
+          LAST_PASSED_SUITES+="${name} "
+        else
+          log INFO "Suite ${name}: env fix changed the error — now a code issue, will send to Claude"
+          all_env_skipped=false
+        fi
+      fi
+    else
+      # Can't fix — skip this suite for the rest of the pipeline
+      log WARN "Suite ${name}: cannot auto-fix '${diagnosis}' — skipping suite for this run"
+      _ENV_SKIP_SUITES="${_ENV_SKIP_SUITES:+${_ENV_SKIP_SUITES},}${name}=${diagnosis}"
+      LAST_FAILED_SUITES="${LAST_FAILED_SUITES//${name} /}"
+      LAST_PASSED_SUITES+="${name} "
+    fi
+  done
+
+  # If all failures were env-skipped, we're done
+  if [ -z "$(echo "$LAST_FAILED_SUITES" | tr -d ' ')" ]; then
+    local skip_count=0
+    [ -n "$_ENV_SKIP_SUITES" ] && skip_count=$(echo "$_ENV_SKIP_SUITES" | tr ',' '\n' | grep -c '.')
+    if [ "$skip_count" -gt 0 ]; then
+      log WARN "All failed suites were environment issues (${skip_count} skipped). Continuing pipeline."
+      log INFO "See ${ENV_FIX_LOG} for details and permanent fix instructions."
+      _update_test_results "env_skip" "0"
+    else
+      log OK "All tests pass after env fixes"
+      _update_test_results "pass" "0"
+    fi
+    _extract_coverage_map || true
+    return 0
+  fi
+
+  # If we auto-fixed some suites, re-run all suites to get a clean baseline
+  if [ "$env_fixed_any" = true ]; then
+    log INFO "Re-running all suites after env fixes..."
+    local rerun_exit=0
+    _run_all_suites || rerun_exit=$?
+    if [ $rerun_exit -eq 0 ]; then
+      log OK "All tests pass after env fixes"
+      _update_test_results "pass" "0"
+      _extract_coverage_map || true
+      return 0
+    fi
+  fi
+
+  # ── Main test-fix loop (only for code failures) ──────────────────────
+  local iteration=0
+
+  if [ "${ESCALATION_ENABLED}" != "true" ]; then
+    # Flat loop (backward compat — ESCALATION_ENABLED=false)
+    while [ $iteration -lt $MAX_TEST_ITERATIONS ]; do
+      iteration=$((iteration + 1))
+      log INFO "Test iteration ${iteration}/${MAX_TEST_ITERATIONS}"
+
+      if [ $iteration -gt 1 ]; then
+        local test_exit=0
+        _run_all_suites || test_exit=$?
+
+        if [ $test_exit -eq 0 ]; then
+          log OK "All tests pass on iteration ${iteration}"
+          _update_test_results "pass" "$iteration"
+          _extract_coverage_map || true
+          return 0
+        fi
+      fi
+
+      log WARN "Tests failed on iteration ${iteration}, asking Claude to fix..."
+
+      local truncated_output
+      truncated_output=$(echo "$LAST_TEST_OUTPUT" | tail -n 400)
+      if [ "$(echo "$LAST_TEST_OUTPUT" | wc -l)" -gt 400 ]; then
+        truncated_output="[...truncated to last 400 lines...]
+${truncated_output}"
+      fi
+
+      run_claude "Tests are failing. Failed suites: ${LAST_FAILED_SUITES}
+Passed suites: ${LAST_PASSED_SUITES}
+
+Here is the test output:
+
+\`\`\`
+${truncated_output}
+\`\`\`
+
+Fix the failures in the failing suites. Do not change test expectations unless the test itself is wrong.
+Fix the implementation to match the tests."
+    done
+
+    _update_test_results "fail" "$MAX_TEST_ITERATIONS"
+    log ERROR "Tests still failing after ${MAX_TEST_ITERATIONS} iterations"
+    return 1
+  fi
+
+  # Tiered escalation loop (ESCALATION_ENABLED=true)
+  while [ $iteration -lt $MAX_TEST_ITERATIONS ]; do
+    iteration=$((iteration + 1))
+    local tier
+    tier=$(_tier_for_iteration "$iteration")
+    log INFO "Test iteration ${iteration}/${MAX_TEST_ITERATIONS} (tier ${tier})"
+
+    # Re-run tests (skip on iteration 1 — pre-flight already ran)
+    if [ $iteration -gt 1 ]; then
+      local test_exit=0
+      _run_all_suites || test_exit=$?
+
+      if [ $test_exit -eq 0 ]; then
+        log OK "All tests pass on iteration ${iteration}"
+        _update_test_results "pass" "$iteration"
+        _extract_coverage_map || true
+        return 0
+      fi
+    fi
+
+    log WARN "Tests failed on iteration ${iteration}, escalation tier ${tier}..."
+
+    # Truncate test output (shared across all tiers)
+    local truncated_output
+    truncated_output=$(echo "$LAST_TEST_OUTPUT" | tail -n 400)
+    if [ "$(echo "$LAST_TEST_OUTPUT" | wc -l)" -gt 400 ]; then
+      truncated_output="[...truncated to last 400 lines...]
+${truncated_output}"
+    fi
+
+    case "$tier" in
+      1)
+        # Tier 1: Tactical fix (current behavior + approach journal)
+        local journal=""
+        journal=$(_format_approach_journal)
+
+        run_claude "${journal:+${journal}
+
+}Tests are failing. Failed suites: ${LAST_FAILED_SUITES}
+Passed suites: ${LAST_PASSED_SUITES}
+
+Here is the test output:
+
+\`\`\`
+${truncated_output}
+\`\`\`
+
+Fix the failures in the failing suites. Do not change test expectations unless the test itself is wrong.
+Fix the implementation to match the tests."
+
+        _record_approach "$iteration"
+        ;;
+
+      2)
+        # Tier 2: Re-anchored fix — re-inject spec + decisions + journal
+        log INFO "Escalating to tier 2: re-anchoring with spec and decisions..."
+        local reanchor_prompt
+        reanchor_prompt=$(_build_reanchor_prompt "$truncated_output")
+        run_claude "$reanchor_prompt"
+        _record_approach "$iteration"
+        ;;
+
+      3)
+        # Tier 3: Architectural consultation — fresh session
+        log INFO "Escalating to tier 3: architectural consultation..."
+        local consult_prompt
+        consult_prompt=$(_build_consultation_prompt "$truncated_output")
+        run_claude_fresh "$consult_prompt"
+
+        # Parse alternatives JSON from fresh session
+        local parsed=""
+        if parsed=$(_extract_json_from_response); then
+          if [ -n "$parsed" ]; then
+            _jq_update --argjson a "$parsed" \
+              '.deterministic.escalation.alternatives = ($a.alternatives // []) | .deterministic.escalation.diagnosis = ($a.diagnosis // null)'
+            _ensure_explain_dir
+            echo "$parsed" > "$EXPLAIN_DIR/alternatives.json"
+            log OK "Consultation produced $(echo "$parsed" | jq '.alternatives | length') alternatives"
+          else
+            log WARN "Tier 3 parse failure — falling back to tactical fix"
+            run_claude "Tests are failing. Failed suites: ${LAST_FAILED_SUITES}
+Here is the test output:
+
+\`\`\`
+${truncated_output}
+\`\`\`
+
+Fix the failures."
+          fi
+        else
+          log WARN "Tier 3 parse failure — falling back to tactical fix"
+          run_claude "Tests are failing. Failed suites: ${LAST_FAILED_SUITES}
+Here is the test output:
+
+\`\`\`
+${truncated_output}
+\`\`\`
+
+Fix the failures."
+        fi
+
+        _record_approach "$iteration"
+        ;;
+
+      4)
+        # Tier 4: Human checkpoint — present alternatives, pause for input
+        log INFO "Escalating to tier 4: human checkpoint..."
+        local choice
+        choice=$(_present_alternatives "$truncated_output")
+
+        case "$choice" in
+          [Aa]|[Bb]|[Cc])
+            local alt_id
+            alt_id=$(echo "$choice" | tr '[:lower:]' '[:upper:]')
+            local alt_json
+            alt_json=$(jq -r --arg id "$alt_id" \
+              '.deterministic.escalation.alternatives[] | select(.id == $id)' \
+              "$STATE_FILE" 2>/dev/null)
+            if [ -n "$alt_json" ]; then
+              _resume_with_alternative "$alt_json" "$truncated_output"
+            else
+              log WARN "Alternative ${alt_id} not found — retrying with tactical fix"
+              run_claude "Tests are failing. Failed suites: ${LAST_FAILED_SUITES}
+Here is the test output:
+\`\`\`
+${truncated_output}
+\`\`\`
+Fix the failures."
+            fi
+            _record_approach "$iteration"
+            ;;
+          [Rr])
+            log INFO "Human chose retry — tactical fix"
+            local journal=""
+            journal=$(_format_approach_journal)
+            run_claude "${journal:+${journal}
+
+}Tests are failing. Failed suites: ${LAST_FAILED_SUITES}
+Passed suites: ${LAST_PASSED_SUITES}
+
+Here is the test output:
+
+\`\`\`
+${truncated_output}
+\`\`\`
+
+Fix the failures in the failing suites. Do not change test expectations unless the test itself is wrong.
+Fix the implementation to match the tests."
+            _record_approach "$iteration"
+            ;;
+          [Qq])
+            log WARN "Human chose to abort pipeline"
+            _update_test_results "escalation_abort" "$iteration"
+            return 1
+            ;;
+          *)
+            log WARN "Unrecognised choice '${choice}' — treating as abort"
+            _update_test_results "escalation_abort" "$iteration"
+            return 1
+            ;;
+        esac
+        ;;
+    esac
+
+    # Track highest tier reached
+    _jq_update --argjson t "$tier" \
+      '.deterministic.escalation.tier_reached = ([$t, (.deterministic.escalation.tier_reached // 0)] | max)'
+  done
+
+  _update_test_results "fail" "$MAX_TEST_ITERATIONS"
+  log ERROR "Tests still failing after ${MAX_TEST_ITERATIONS} iterations"
+  return 1
+}
+
+# ─── Vacuousness Pass 2a — semantic mutation (Gate 2) ────────────────────────
+# Runs after test_fix (impl + tests are green), before ci_checks. Generates
+# semantic mutants per the taxonomy (D1) and verifies each is killed by ≥1
+# test. Survivors → vacuous coverage of that mutation site.
+phase_vacuousness_pass_2_semantic() {
+  _ensure_explain_dir
+
+  local changed_json
+  changed_json=$(_state_get '.deterministic.files_changed // []')
+  local impl_files
+  impl_files=$(echo "$changed_json" | jq -r '. // [] | map(select(test("(_test\\.|_test/|/test/|\\.test\\.|\\.spec\\.)") | not))[]' 2>/dev/null || echo "")
+
+  if [ -z "$impl_files" ]; then
+    log INFO "Vacuousness Pass 2 (semantic): no impl files in diff — skipping"
+    local empty='{"survivors": [], "killed": [], "invalid_mutants": []}'
+    echo "$empty" > "$EXPLAIN_DIR/vacuousness_pass_2_semantic.json"
+    _jq_update --argjson v "$empty" '.semantic.vacuousness.pass_2_semantic = $v'
+    return 0
+  fi
+
+  local taxonomy
+  taxonomy=$(_load_vacuousness_taxonomy)
+
+  # Single Claude call per phase: ask for all applicable mutants across all
+  # impl files, sorted by file then line for determinism (D1's contract).
+  local files_block
+  files_block=$(echo "$impl_files" | while IFS= read -r f; do
+    [ -n "$f" ] || continue
+    local abs="${PROJECT_ROOT}/$f"
+    if [ -f "$abs" ]; then
+      printf '\n--- %s ---\n' "$f"
+      cat "$abs"
+    else
+      printf '\n--- %s ---\n(file not present in working tree)\n' "$f"
+    fi
+  done)
+
+  local rc_output
+  rc_output=$(run_claude_fresh "${taxonomy}
+
+---
+
+You are the semantic-mutation generator for the vacuousness gate. List every applicable mutation across the impl files below, sorted by file then line.
+
+Files:
+${files_block}
+
+Output ONLY a JSON array conforming to the schema in the taxonomy. No prose, no fences." 2>/dev/null)
+
+  # Prefer stdout (test stubs emit there); fall back to LAST_RESPONSE_TEXT
+  # for the real run_claude_fresh path. Anything unparseable becomes [].
+  local mutants
+  mutants=$(echo "${rc_output:-${LAST_RESPONSE_TEXT:-}}" | jq -c '.' 2>/dev/null)
+  case "$mutants" in ""|"null") mutants="[]" ;; esac
+
+  local survivors_file killed_file invalid_file
+  survivors_file=$(mktemp); killed_file=$(mktemp); invalid_file=$(mktemp)
+  printf '[]' > "$survivors_file"
+  printf '[]' > "$killed_file"
+  printf '[]' > "$invalid_file"
+
+  local mutant_count
+  mutant_count=$(echo "$mutants" | jq 'length' 2>/dev/null || echo 0)
+  local i=0
+  while [ "$i" -lt "$mutant_count" ]; do
+    local m
+    m=$(echo "$mutants" | jq -c ".[$i]")
+    local m_file m_line m_cat m_mutated_text
+    m_file=$(echo "$m" | jq -r '.file')
+    m_line=$(echo "$m" | jq -r '.line')
+    m_cat=$(echo "$m" | jq -r '.category')
+    m_mutated_text=$(echo "$m" | jq -r '.mutated // ""')
+
+    local mutated_tmp
+    mutated_tmp=$(mktemp)
+    printf '%s' "$m_mutated_text" > "$mutated_tmp"
+
+    # Syntax check (D3-004): if SYNTAX_CHECK_COMMAND is set and rejects the
+    # mutated content, classify as invalid and skip running tests. Use eval
+    # so multi-arg commands work (e.g. SYNTAX_CHECK_COMMAND="mix compile
+    # --no-deps-check"); the mutated path is shell-quoted to survive eval.
+    if [ -n "${SYNTAX_CHECK_COMMAND:-}" ]; then
+      if ! eval "${SYNTAX_CHECK_COMMAND} \"\$mutated_tmp\"" >/dev/null 2>&1; then
+        jq --argjson m "$m" '. + [$m]' "$invalid_file" > "$invalid_file.tmp" && mv "$invalid_file.tmp" "$invalid_file"
+        rm -f "$mutated_tmp"
+        i=$((i + 1))
+        continue
+      fi
+    fi
+
+    # Apply + test. If the impl file is absent in the working tree (common
+    # in unit-test fixtures), skip the apply step but still run the suite
+    # callback so survivor classification works. NOTE: in this bypass path
+    # we never actually mutate anything — survivor here means "tests pass on
+    # unmodified code", which the unit-test stubs simulate. In production
+    # the file should always exist; if it doesn't, the result is advisory.
+    local target_abs="${PROJECT_ROOT}/${m_file}"
+    local rc=0
+    if [ -f "$target_abs" ]; then
+      _vacuous_test_runner_cb() { _run_all_suites; }
+      _vacuous_apply_mutant "$target_abs" "$mutated_tmp" _vacuous_test_runner_cb "${m_file}:${m_line}:${m_cat}" || rc=$?
+    else
+      _run_all_suites || rc=$?
+    fi
+
+    if [ "$rc" -eq 0 ]; then
+      jq --argjson m "$m" '. + [$m]' "$survivors_file" > "$survivors_file.tmp" && mv "$survivors_file.tmp" "$survivors_file"
+    else
+      jq --argjson m "$m" '. + [$m]' "$killed_file" > "$killed_file.tmp" && mv "$killed_file.tmp" "$killed_file"
+    fi
+
+    rm -f "$mutated_tmp"
+    i=$((i + 1))
+  done
+
+  # EXPECTED_SURVIVORS filter (D3-005): suppress newline-separated
+  # file:line:category entries from the survivors array.
+  if [ -n "${EXPECTED_SURVIVORS:-}" ]; then
+    local expected_arr
+    expected_arr=$(printf '%s' "$EXPECTED_SURVIVORS" | jq -R -s -c 'split("\n") | map(select(length > 0))')
+    jq --argjson exp "$expected_arr" \
+      'map(select((.file + ":" + (.line | tostring) + ":" + .category) as $k | ($exp | index($k)) == null))' \
+      "$survivors_file" > "$survivors_file.tmp" && mv "$survivors_file.tmp" "$survivors_file"
+  fi
+
+  local artefact
+  artefact=$(jq -n \
+    --argjson s "$(cat "$survivors_file")" \
+    --argjson k "$(cat "$killed_file")" \
+    --argjson inv "$(cat "$invalid_file")" \
+    '{survivors: $s, killed: $k, invalid_mutants: $inv}')
+  echo "$artefact" > "$EXPLAIN_DIR/vacuousness_pass_2_semantic.json"
+  _jq_update --argjson v "$artefact" '.semantic.vacuousness.pass_2_semantic = $v'
+
+  rm -f "$survivors_file" "$killed_file" "$invalid_file"
+
+  local survivor_count
+  survivor_count=$(echo "$artefact" | jq '.survivors | length')
+  if [ "$survivor_count" -gt 0 ]; then
+    log WARN "Vacuousness Pass 2 (semantic): ${survivor_count} surviving mutant(s) — see ${EXPLAIN_DIR}/vacuousness_pass_2_semantic.json"
+    if [ "${AUTO_REWRITE_VACUOUS:-0}" != "1" ]; then
+      return 1
+    fi
+  else
+    log OK "Vacuousness Pass 2 (semantic): all mutants killed"
+  fi
+  return 0
+}
+
+# ─── Vacuousness Pass 2b — coverage-driven mutation (Gate 3) ────────────────
+# Reads the upstream coverage_map artefact, surfaces uncovered lines, and
+# runs targeted mutations at covered-but-suspect lines. Surviving targeted
+# mutants → weakly-covered lines (the high-coverage-low-confidence shape).
+phase_vacuousness_pass_2_coverage() {
+  _ensure_explain_dir
+
+  local cov_path="${EXPLAIN_DIR}/coverage_map.json"
+
+  if [ ! -f "$cov_path" ]; then
+    warn "coverage_map.json missing — vacuousness Pass 2 (coverage) running fallback coverage command"
+    if [ -n "${COVERAGE_COMMAND:-}" ]; then
+      "$COVERAGE_COMMAND" >/dev/null 2>&1 || true
+    else
+      # Auto-detect (best-effort)
+      if [ -f "${PROJECT_ROOT:-.}/mix.exs" ]; then
+        ( cd "$PROJECT_ROOT" && mix test --cover ) >/dev/null 2>&1 || true
+      elif [ -f "${PROJECT_ROOT:-.}/package.json" ]; then
+        ( cd "$PROJECT_ROOT" && npm test -- --coverage ) >/dev/null 2>&1 || true
+      elif [ -f "${PROJECT_ROOT:-.}/pyproject.toml" ] || [ -f "${PROJECT_ROOT:-.}/setup.cfg" ]; then
+        ( cd "$PROJECT_ROOT" && pytest --cov ) >/dev/null 2>&1 || true
+      fi
+    fi
+  fi
+
+  local changed_json
+  changed_json=$(_state_get '.deterministic.files_changed // []')
+  local impl_files
+  impl_files=$(echo "$changed_json" | jq -r '. // [] | map(select(test("(_test\\.|_test/|/test/|\\.test\\.|\\.spec\\.)") | not))[]' 2>/dev/null || echo "")
+
+  local weakly_file uncovered_file
+  weakly_file=$(mktemp); uncovered_file=$(mktemp)
+  printf '[]' > "$weakly_file"
+  printf '[]' > "$uncovered_file"
+
+  if [ -z "$impl_files" ]; then
+    log INFO "Vacuousness Pass 2 (coverage): no impl files in diff — skipping"
+    local empty='{"weakly_covered_lines": [], "uncovered_lines": []}'
+    echo "$empty" > "$EXPLAIN_DIR/vacuousness_pass_2_coverage.json"
+    _jq_update --argjson v "$empty" '.semantic.vacuousness.pass_2_coverage = $v'
+    rm -f "$weakly_file" "$uncovered_file"
+    return 0
+  fi
+
+  # Iterate using a process-substitution pattern that keeps the loop body
+  # in the parent shell so writes to local temp files persist (avoiding
+  # the "while-in-pipeline" subshell trap).
+  local _f
+  for _f in $impl_files; do
+    [ -n "$_f" ] || continue
+    local lines_stream=""
+    if [ -f "$cov_path" ]; then
+      lines_stream=$(jq -r --arg f "$_f" '
+        (.files // {})[$f] as $entry |
+        (($entry.lines // []) | map({line, count}))[] |
+        "\($f)\t\(.line)\t\(.count)"
+      ' "$cov_path" 2>/dev/null)
+    fi
+    if [ -z "$lines_stream" ]; then
+      continue
+    fi
+
+    local _cline_arr=""
+    while IFS=$'\t' read -r cf cline ccount; do
+      [ -n "$cline" ] || continue
+      if [ "${ccount:-0}" = "0" ]; then
+        jq --arg f "$cf" --argjson l "$cline" \
+          '. + [{file: $f, line: $l, coverage_count: 0}]' \
+          "$uncovered_file" > "$uncovered_file.tmp" && mv "$uncovered_file.tmp" "$uncovered_file"
+        continue
+      fi
+
+      # The coverage gate's targeted mutation is a placeholder: replacing
+      # the entire file with a marker string. In practice this mostly
+      # produces a syntactically-broken file that fails to load, which the
+      # callback reads as "tests fail" → mutant killed. A surviving mutant
+      # here therefore means "tests pass even with this file completely
+      # broken" — a strong signal of weak coverage. A future iteration
+      # could ask Claude for line-targeted mutations via the taxonomy.
+      local mutated_tmp
+      mutated_tmp=$(mktemp)
+      printf '%s' "(line $cline mutated)" > "$mutated_tmp"
+      local target_abs="${PROJECT_ROOT}/${cf}"
+      local rc=0
+      _vacuous_cov_runner_cb() { _run_all_suites 2>/dev/null || return 1; }
+      if [ -f "$target_abs" ]; then
+        _vacuous_apply_mutant "$target_abs" "$mutated_tmp" _vacuous_cov_runner_cb "${cf}:${cline}" || rc=$?
+      else
+        # File not present — call the helper but allow it to no-op via the
+        # safe-restore path. Pass provenance so test stubs can match.
+        local placeholder
+        placeholder=$(mktemp)
+        printf '' > "$placeholder"
+        _vacuous_apply_mutant "$placeholder" "$mutated_tmp" _vacuous_cov_runner_cb "${cf}:${cline}" || rc=$?
+        rm -f "$placeholder"
+      fi
+      rm -f "$mutated_tmp"
+
+      if [ "$rc" -eq 0 ]; then
+        local suggestion=""
+        suggestion=$(run_claude "A targeted mutation at ${cf}:${cline} survived despite tests reporting ${ccount} hits on this line. Suggest a one-paragraph assertion shape that would kill this mutant — focus on observable side-effects (row counts, exact return values, external-call invocations)." 2>/dev/null || echo "")
+        jq --arg f "$cf" --argjson l "$cline" --argjson cnt "$ccount" --arg s "$suggestion" \
+          '. + [{file: $f, line: $l, coverage_count: $cnt, coverage_pct: 100, surviving_mutation: "targeted single-line", suggested_assertion: $s}]' \
+          "$weakly_file" > "$weakly_file.tmp" && mv "$weakly_file.tmp" "$weakly_file"
+      fi
+    done <<EOF
+$lines_stream
+EOF
+  done
+
+  local artefact
+  artefact=$(jq -n \
+    --argjson w "$(cat "$weakly_file")" \
+    --argjson u "$(cat "$uncovered_file")" \
+    '{weakly_covered_lines: $w, uncovered_lines: $u}')
+  echo "$artefact" > "$EXPLAIN_DIR/vacuousness_pass_2_coverage.json"
+  _jq_update --argjson v "$artefact" '.semantic.vacuousness.pass_2_coverage = $v'
+
+  rm -f "$weakly_file" "$uncovered_file"
+
+  local w_count u_count
+  w_count=$(echo "$artefact" | jq '.weakly_covered_lines | length')
+  u_count=$(echo "$artefact" | jq '.uncovered_lines | length')
+  if [ "$w_count" -gt 0 ]; then
+    log WARN "Vacuousness Pass 2 (coverage): ${w_count} weakly-covered line(s), ${u_count} uncovered"
+    if [ "${AUTO_REWRITE_VACUOUS:-0}" != "1" ]; then
+      return 1
+    fi
+  else
+    log OK "Vacuousness Pass 2 (coverage): all covered lines mutation-sensitive (${u_count} uncovered)"
+  fi
+  return 0
+}
+
+phase_ci_checks() {
+  local checks
+  checks=$(_discover_ci_checks)
+
+  if [ -z "$checks" ]; then
+    log OK "No CI checks configured — skipping"
+    _jq_update '.deterministic.ci_checks_results.final_status = "skipped"'
+    return 0
+  fi
+
+  # Record discovered checks in state
+  local check_names=()
+  for check_fn in $checks; do
+    check_names+=("${check_fn#ci_check_}")
+  done
+  _jq_update --argjson names "$(printf '%s\n' "${check_names[@]}" | jq -R . | jq -s .)" \
+    '.deterministic.ci_checks_results.checks_discovered = $names'
+
+  log INFO "CI checks (max ${MAX_CI_ITERATIONS} iterations)"
+
+  local ci_tmp_dir
+  ci_tmp_dir=$(mktemp -d "${TMPDIR:-/tmp}/ac_ci_checks.XXXXXX")
+  trap "rm -rf '$ci_tmp_dir'" RETURN
+
+  local iteration=0
+  while [ $iteration -lt $MAX_CI_ITERATIONS ]; do
+    iteration=$((iteration + 1))
+    log INFO "CI check iteration ${iteration}/${MAX_CI_ITERATIONS}"
+
+    # ── Run all checks ──────────────────────────────────────────────────
+    local all_passed=true
+    local auto_fixable=""
+    local claude_fixable=""
+
+    for check_fn in $checks; do
+      local name="${check_fn#ci_check_}"
+      log INFO "Running check: ${name}..."
+      local exit_code=0
+      "$check_fn" > "${ci_tmp_dir}/${name}.out" 2>&1 || exit_code=$?
+
+      if [ $exit_code -ne 0 ]; then
+        all_passed=false
+        if _has_ci_fix "$name"; then
+          auto_fixable+="${name} "
+        else
+          claude_fixable+="${name} "
+        fi
+        log WARN "Check ${name}: FAIL"
+      else
+        log OK "Check ${name}: PASS"
+      fi
+    done
+
+    if [ "$all_passed" = true ]; then
+      log OK "All CI checks pass on iteration ${iteration}"
+      _jq_update --arg iters "$iteration" \
+        '.deterministic.ci_checks_results.final_status = "pass" |
+         .deterministic.ci_checks_results.iterations_needed = ($iters | tonumber)'
+      return 0
+    fi
+
+    local any_fixes_applied=false
+
+    # ── Auto-fix ────────────────────────────────────────────────────────
+    for name in $auto_fixable; do
+      log INFO "Auto-fixing: ${name}..."
+      "ci_fix_${name}" > /dev/null 2>&1 || true
+      any_fixes_applied=true
+
+      # Re-check to confirm the fix worked
+      local recheck_exit=0
+      "ci_check_${name}" > "${ci_tmp_dir}/${name}.out" 2>&1 || recheck_exit=$?
+      if [ $recheck_exit -ne 0 ]; then
+        log WARN "Auto-fix for ${name} did not fully resolve — promoting to Claude"
+        claude_fixable+="${name} "
+      else
+        log OK "Auto-fix resolved: ${name}"
+        _jq_update --arg n "$name" \
+          '.deterministic.ci_checks_results.auto_fixed += [$n] | .deterministic.ci_checks_results.auto_fixed |= unique'
+      fi
+    done
+
+    # ── Claude-fix ──────────────────────────────────────────────────────
+    if [ -n "${claude_fixable}" ]; then
+      local prompt
+      prompt="The following CI checks are failing after auto-fixes have been applied:\n\n"
+      for name in $claude_fixable; do
+        local truncated
+        truncated=$(tail -n 200 "${ci_tmp_dir}/${name}.out" 2>/dev/null || echo "(no output)")
+        prompt+="### ${name}\n\`\`\`\n${truncated}\n\`\`\`\n\n"
+      done
+      prompt+="Fix these issues in the source code. Do not change test expectations unless a test is genuinely wrong."
+
+      run_claude "$prompt"
+      any_fixes_applied=true
+
+      # Record Claude-fixed checks
+      for name in $claude_fixable; do
+        _jq_update --arg n "$name" \
+          '.deterministic.ci_checks_results.claude_fixed += [$n] | .deterministic.ci_checks_results.claude_fixed |= unique'
+      done
+    fi
+
+    # ── Re-run tests after any fixes ────────────────────────────────────
+    if [ "$any_fixes_applied" = true ]; then
+      log INFO "Re-running tests after CI fixes..."
+      if ! _run_all_suites; then
+        log WARN "CI fixes broke tests — asking Claude to fix..."
+        local truncated_test_output
+        truncated_test_output=$(echo "$LAST_TEST_OUTPUT" | tail -n 400)
+        run_claude "Your CI check fixes broke tests. Failed suites: ${LAST_FAILED_SUITES}
+
+\`\`\`
+${truncated_test_output}
+\`\`\`
+
+Fix the test failures without reverting the CI fixes. Adjust the implementation so both CI checks and tests pass."
+      fi
+    fi
+  done
+
+  _jq_update --arg iters "$MAX_CI_ITERATIONS" \
+    '.deterministic.ci_checks_results.final_status = "fail" |
+     .deterministic.ci_checks_results.iterations_needed = ($iters | tonumber)'
+  log ERROR "CI checks still failing after ${MAX_CI_ITERATIONS} iterations"
+  return 1
+}
+
+# ─── Quality Phase Functions ─────────────────────────────────────────────────
+# Each uses run_claude_fresh for its first call (with context pack), then
+# run_claude (--continue) for subsequent calls within the same phase.
+
+phase_impact() {
+  if [ "${EXPLAIN_PHASES:-true}" != "true" ]; then
+    log INFO "Explainability disabled — skipping impact assessment"
+    return 0
+  fi
+
+  _ensure_explain_dir
+
+  if [ "$HAS_ARTIFACTS" = true ]; then
+    # Step A: Deterministic blast radius computation
+    log INFO "Computing blast radius from recovery artifacts..."
+    if _compute_blast_radius; then
+      if [ ! -f "$EXPLAIN_DIR/blast_radius.json" ]; then
+        log WARN "Blast radius computation produced no output — falling back to LLM-only"
+        _impact_llm_only
+        return 0
+      fi
+
+      # Step B: Classification gate
+      local classification
+      classification=$(jq -r '.classification // "leaf"' "$EXPLAIN_DIR/blast_radius.json" 2>/dev/null)
+      log INFO "Change classification: ${classification}"
+
+      if [ "$classification" = "leaf" ]; then
+        log OK "Leaf change — skipping impact narrative"
+        _jq_update '.semantic.impact_classification = "leaf"'
+        return 0
+      fi
+
+      # Step C: Narrative synthesis for boundary/core
+      log INFO "Generating impact narrative (${classification} change)..."
+      local blast_content
+      blast_content=$(cat "$EXPLAIN_DIR/blast_radius.json")
+
+      local context
+      context=$(_build_context_pack "skill_chain")
+
+      run_claude_fresh "${context}
+
+---
+
+You are reviewing the blast radius of a code change.
+The following impact data was computed by analysing the codebase's dependency graphs, data ownership, event contracts, and invariants.
+
+\`\`\`json
+${blast_content}
+\`\`\`
+
+Write a concise impact assessment:
+1. Which downstream systems or workflows could be affected?
+2. Are there any invariants this change could violate?
+3. Are there view/table assumptions that need verification?
+4. What specific tests or manual checks should be added?
+
+Keep it under 500 words. Be specific — cite the evidence from the blast radius data."
+
+      echo "$LAST_RESPONSE_TEXT" > "$EXPLAIN_DIR/impact_assessment.md"
+      _jq_update --arg c "$classification" '.semantic.impact_classification = $c'
+      log OK "Impact assessment saved to $EXPLAIN_DIR/impact_assessment.md"
+
+      # Core classification gate
+      if [ "$classification" = "core" ]; then
+        log WARN "CORE change detected — review impact at: $EXPLAIN_DIR/impact_assessment.md"
+        log INFO "Press Enter to continue, or Ctrl+C to abort..."
+        read -r
+      fi
+    else
+      log WARN "blast_radius.py failed — falling back to LLM-only"
+      _impact_llm_only
+    fi
+  else
+    _impact_llm_only
+  fi
+}
+
+_compute_blast_radius() {
+  local changed_files
+  changed_files=$(_state_get '.deterministic.files_changed[]' 2>/dev/null || true)
+
+  if [ -z "$changed_files" ]; then
+    log WARN "No changed files in state — skipping blast radius"
+    return 1
+  fi
+
+  # Write changed files to a temp file for blast_radius.py
+  local tmpfile
+  tmpfile=$(mktemp)
+  echo "$changed_files" > "$tmpfile"
+
+  local args=()
+  args+=(--changed-files "$tmpfile")
+  args+=(--output "$EXPLAIN_DIR/blast_radius.json")
+
+  # Add each artifact file if it exists
+  [ -f "$ARTIFACTS_DIR/system_graph.json" ] && args+=(--system-graph "$ARTIFACTS_DIR/system_graph.json")
+  [ -f "$ARTIFACTS_DIR/behaviour_graph.json" ] && args+=(--behaviour-graph "$ARTIFACTS_DIR/behaviour_graph.json")
+  [ -f "$ARTIFACTS_DIR/data_ownership.json" ] && args+=(--data-ownership "$ARTIFACTS_DIR/data_ownership.json")
+  [ -f "$ARTIFACTS_DIR/event_contracts.json" ] && args+=(--event-contracts "$ARTIFACTS_DIR/event_contracts.json")
+  [ -f "$ARTIFACTS_DIR/failure_topology.json" ] && args+=(--failure-topology "$ARTIFACTS_DIR/failure_topology.json")
+  [ -f "$ARTIFACTS_DIR/invariants.json" ] && args+=(--invariants "$ARTIFACTS_DIR/invariants.json")
+  [ -f "$ARTIFACTS_DIR/test_coverage_topology.json" ] && args+=(--test-coverage "$ARTIFACTS_DIR/test_coverage_topology.json")
+
+  python3 "$SCRIPT_DIR/blast_radius.py" "${args[@]}" 2>&1 | tee -a "$LOG_FILE"
+  local rc=${PIPESTATUS[0]}
+
+  rm -f "$tmpfile"
+  return $rc
+}
+
+_impact_llm_only() {
+  log INFO "Running LLM-only impact assessment (no recovery artifacts)"
+
+  local context
+  context=$(_build_context_pack "skill_chain")
+
+  local changed_files
+  changed_files=$(_state_get '.deterministic.files_changed[]' 2>/dev/null || echo "(unknown)")
+
+  run_claude_fresh "${context}
+
+---
+
+No recovery artifacts available — blast radius analysis is LLM-only.
+Consider running recovery analysis for this project for deterministic impact assessment.
+
+List the tables/entities this code reads and writes. For each, consider:
+1. Is it a table or a view? If a view, what does it filter?
+2. Do other parts of the system depend on it?
+3. Are there event contracts that trigger on changes to it?
+4. What are the downstream effects of this change?
+
+These files were changed:
+${changed_files}
+
+Output a brief impact assessment (under 300 words)."
+
+  _ensure_explain_dir
+  echo "$LAST_RESPONSE_TEXT" > "$EXPLAIN_DIR/impact_assessment.md"
+  _jq_update '.semantic.impact_classification = "leaf_llm_only"'
+  log OK "LLM-only impact assessment saved"
+}
+
+phase_skill_chain() {
+  local context
+  context=$(_build_context_pack "skill_chain")
+
+  # Build test audit context for the reviewer
+  local test_audit_prompt=""
+  local audit_status
+  audit_status=$(_state_get '.semantic.test_audit.status // "none"')
+  if [ "$audit_status" = "audited" ]; then
+    local del add net deleted_blocks_text
+    del=$(_state_get '.semantic.test_audit.deleted_assertions // 0')
+    add=$(_state_get '.semantic.test_audit.added_assertions // 0')
+    net=$(_state_get '.semantic.test_audit.net // 0')
+    deleted_blocks_text=$(_state_get '(.semantic.test_audit.deleted_blocks // []) | map("  - " + .) | join("\n")')
+
+    if [ "$net" -lt 0 ]; then
+      test_audit_prompt="
+- TEST DELETION AUDIT (${del} assertions deleted, ${add} added, net: ${net}):
+${deleted_blocks_text:+  Deleted test blocks:
+${deleted_blocks_text}
+}  For EACH deleted it()/expect() in test files, verify:
+  1. Does the tested scenario still exist under a different name/entity? If yes → UPDATE the test to the new context, do NOT delete it.
+  2. If source code was changed (e.g. type signature, error format) → verify the test assertion was updated to match, not just deleted.
+  3. Deep.equal/toEqual assertions for scoring, eligibility, or result shape should be adapted to replacement entities, not removed.
+  4. Only delete a test if the tested code path has been removed with NO replacement.
+  Restore any unjustified deletions by updating them to the new context."
+    fi
+  fi
+
+  # Coding review — first call starts fresh session with context pack
+  log INFO "Running coding review..."
+  local no_rerun_tests="IMPORTANT: Tests have already passed in the test_fix phase. Do NOT re-run tests (mix test, npm test, etc.). Only review the code and make changes to the source files. If you make changes that could break tests, note what should be re-tested but do not run them yourself."
+
+  run_claude_fresh "${context}
+
+---
+
+You are reviewing code changes in the ${PROJECT_NAME} project.
+
+${no_rerun_tests}
+
+Review all code in the changed files for:
+- Unnecessary complexity or abstraction
+- Missing error handling at system boundaries
+- Inconsistent naming or patterns compared to existing codebase
+${test_audit_prompt}
+${REVIEW_EXTRAS:+${REVIEW_EXTRAS}
+}Fix any issues you find."
+
+  # Pattern conformance — continues the skill_chain conversation
+  if [ "${PATTERN_CONFORMANCE}" = "true" ]; then
+    log INFO "Running pattern conformance..."
+    _run_pattern_conformance
+    _extract_conformance_findings
+  fi
+
+  # Security check — continues the skill_chain conversation
+  log INFO "Running security check..."
+  run_claude "${no_rerun_tests}
+
+Review all code in the changed files for security issues:
+- No secrets or API keys in source code
+- Input validation at system boundaries (user input, external APIs)
+- No XSS in rendered content
+- Proper auth checks on routes
+${SECURITY_EXTRAS:+${SECURITY_EXTRAS}
+}Fix any issues you find."
+
+  # Simplification — continues the skill_chain conversation
+  log INFO "Running simplification..."
+  run_claude "${no_rerun_tests}
+
+Review all code in the changed files for simplification:
+- Remove dead code, unused imports, commented-out blocks
+- Replace over-engineered abstractions with simpler alternatives
+- Ensure no file exceeds ${MAX_LOC} lines (excluding tests)
+- If a file exceeds ${MAX_LOC} lines, split it into focused modules
+Fix any issues you find."
+
+  # Extract structured findings so downstream phases (especially final) can
+  # surface specific issues, security assessment, and simplifications made.
+  _extract_skill_chain_findings
+
+  log OK "Skill chain complete"
+}
+
+phase_loc_enforcement() {
+  log INFO "LOC enforcement (max ${MAX_LOC} LOC, max ${MAX_REFACTOR_ROUNDS} rounds)"
+
+  local changed_files
+  changed_files="$(get_changed_files)"
+
+  if [ -z "$changed_files" ]; then
+    log OK "No changed files — skipping LOC enforcement"
+    return 0
+  fi
+
+  local context
+  context=$(_build_context_pack "loc_enforcement")
+
+  local round=0
+  local prev_long_files=""
+  local first_call=true
+
+  while [ $round -lt $MAX_REFACTOR_ROUNDS ]; do
+    round=$((round + 1))
+    local long_files
+    long_files="$(_find_long_files "$MAX_LOC" | _filter_to_changed "$changed_files")"
+
+    if [ -z "$long_files" ]; then
+      log OK "All session files within ${MAX_LOC} LOC limit"
+      return 0
+    fi
+
+    # Stale-detection: if the list is identical to last round, Claude couldn't
+    # (or chose not to) split these files. Break instead of looping forever.
+    if [ "$long_files" = "$prev_long_files" ]; then
+      log WARN "No progress since last round — these files could not be split further:"
+      echo "$long_files" | while IFS= read -r line; do
+        log WARN "  $line"
+      done
+      log WARN "Continuing to next phase."
+      return 0
+    fi
+    prev_long_files="$long_files"
+
+    log WARN "Session files exceeding ${MAX_LOC} LOC (round ${round}):"
+    echo "$long_files" | while IFS= read -r line; do
+      log WARN "  $line"
+    done
+
+    local refactor_prompt="The following files exceed ${MAX_LOC} lines of code:
+
+${long_files}
+
+The line count is a trigger, not the rubric. Split on the **Single Responsibility Principle**: each resulting file should have one reason to change. Before extracting, identify the distinct concerns the file currently holds (e.g. data access, business rules, formatting, orchestration, type definitions) — then extract each concern into its own module named after that concern.
+
+Refactor each file:
+1. **Identify concerns** — list the responsibilities the file conflates. If it holds only one (a long but cohesive pure function, a single UI component, a thin orchestrator of re-exports), the line count may be an acceptable tradeoff — explain why and move on.
+2. **Extract along concern boundaries** — not line-count boundaries. Name new files after the concern they own (e.g. \`userRepository.ts\`, \`userValidation.ts\`, not \`userHelpers2.ts\`).
+3. **Maintain all existing exports** (no breaking changes).
+4. **Update imports** in dependent files.
+5. **Ensure tests still pass** after refactoring.
+
+Red flags that a split is cohesion-preserving and right:
+- Each new file has a single exported concept (or a tight cluster of one concept + its types).
+- Each new file could be unit-tested independently.
+- You can name each new file's responsibility in one short sentence.
+
+Red flags that a split is mechanical/wrong:
+- New file names end in \`Utils\`, \`Helpers\`, \`Misc\`, or numbered suffixes.
+- Functions that always call each other are in separate files.
+- Types are separated from the only code that uses them."
+
+    if [ "$first_call" = true ]; then
+      run_claude_fresh "${context}
+
+---
+
+${refactor_prompt}"
+      first_call=false
+    else
+      run_claude "$refactor_prompt"
+    fi
+
+    # Smoke test after refactor
+    if ! _run_all_suites; then
+      log ERROR "Tests broke during LOC refactoring on round ${round}"
+      run_claude "The refactoring broke tests. Fix the failures without reverting the split — adjust imports and references."
+    fi
+
+    # Refresh changed files — refactoring creates new files
+    changed_files="$(get_changed_files)"
+  done
+
+  log WARN "LOC enforcement incomplete after ${MAX_REFACTOR_ROUNDS} rounds"
+  return 1
+}
+
+# Check if any file in a newline-separated list matches a glob pattern.
+# Handles JSON array globs (["*.tsx", "*.jsx"]) and bare string globs ("*.tsx").
+# Uses bash extglob and shopt globstar-style matching.
+# Returns 0 if any file matches, 1 otherwise.
+_files_match_glob() {
+  local globs_raw="$1"
+  local changed_files="$2"
+
+  # Parse globs — handle JSON array ["*.tsx", "*.jsx"] or bare string
+  local -a globs=()
+  if [[ "$globs_raw" == \[* ]]; then
+    # JSON array — extract quoted strings
+    while IFS= read -r g; do
+      globs+=("$g")
+    done < <(echo "$globs_raw" | tr -d '[]' | tr ',' '\n' | sed 's/^[[:space:]]*"//; s/"[[:space:]]*$//' | grep -v '^$')
+  elif [ -n "$globs_raw" ]; then
+    globs+=("$globs_raw")
+  fi
+
+  # No globs defined — rule has no file restriction
+  if [ ${#globs[@]} -eq 0 ]; then
+    return 0
+  fi
+
+  # Check each changed file against each glob
+  while IFS= read -r file; do
+    [ -z "$file" ] && continue
+    for glob in "${globs[@]}"; do
+      # Convert glob to regex: ** → .*, * → [^/]*, . → \., rest literal
+      local regex
+      regex=$(echo "$glob" | sed \
+        -e 's/\./\\./g' \
+        -e 's/\*\*/.*/g' \
+        -e 's/\([^.]\)\*/\1[^\/]*/g' \
+        -e 's/^\*/[^\/]*/g')
+      if [[ "$file" =~ ^${regex}$ ]]; then
+        return 0
+      fi
+    done
+  done <<< "$changed_files"
+
+  return 1
+}
+
+# Extract a YAML frontmatter field value from an .mdc file.
+# Usage: _mdc_field "fieldname" < file.mdc
+_mdc_field() {
+  local field="$1"
+  # Read between first and second ---, extract the field
+  sed -n '/^---$/,/^---$/p' | grep "^${field}:" | sed "s/^${field}:[[:space:]]*//"
+}
+
+# Load repo-specific review rules from .cursor/BUGBOT.md and .cursor/rules/**/*.mdc
+# .mdc files are filtered by their frontmatter globs against the changed files list.
+# alwaysApply: true rules are always included regardless of globs.
+# Returns the combined rules as a string, or empty if none found.
+_load_repo_review_rules() {
+  local changed_files="$1"
+  local rules=""
+  local found_any=false
+
+  # Load BUGBOT.md if present (always applies — it's repo-wide)
+  if [ -f "${PROJECT_ROOT}/.cursor/BUGBOT.md" ]; then
+    rules+="
+### Repo Review Rules (from .cursor/BUGBOT.md)
+
+$(cat "${PROJECT_ROOT}/.cursor/BUGBOT.md")
+"
+    log INFO "Loaded repo review rules from .cursor/BUGBOT.md"
+    found_any=true
+  fi
+
+  # Load .cursor/rules/**/*.mdc files — filter by globs and alwaysApply
+  local mdc_files
+  mdc_files=$(find "${PROJECT_ROOT}/.cursor/rules" -name "*.mdc" -type f 2>/dev/null || true)
+
+  if [ -n "$mdc_files" ]; then
+    local included_count=0
+    local skipped_count=0
+    local org_rules=""
+
+    while IFS= read -r mdc_file; do
+      local relative_path="${mdc_file#"${PROJECT_ROOT}/"}"
+
+      # Extract frontmatter fields
+      local always_apply globs_raw
+      always_apply=$(cat "$mdc_file" | _mdc_field "alwaysApply")
+      globs_raw=$(cat "$mdc_file" | _mdc_field "globs")
+
+      # Determine if this rule should be included
+      local include=false
+      if [ "$always_apply" = "true" ]; then
+        include=true
+      elif _files_match_glob "$globs_raw" "$changed_files"; then
+        include=true
+      fi
+
+      if [ "$include" = true ]; then
+        # Strip YAML frontmatter, keep body
+        local body
+        # awk replaces `sed '1{/^$/d}'` (GNU-only brace form) — BSD/macOS
+        # sed rejects it. Drops the first line only if it's blank.
+        body=$(sed -n '/^---$/,/^---$/!p' "$mdc_file" | awk 'NR==1 && /^$/ { next } { print }')
+        if [ -n "$body" ]; then
+          org_rules+="
+#### ${relative_path}
+${body}
+"
+          log INFO "Loaded review rule: ${relative_path} ($([ "$always_apply" = "true" ] && echo "alwaysApply" || echo "glob match"))"
+          included_count=$((included_count + 1))
+        fi
+      else
+        log INFO "Skipped review rule: ${relative_path} (no glob match)"
+        skipped_count=$((skipped_count + 1))
+      fi
+    done <<< "$mdc_files"
+
+    if [ $included_count -gt 0 ]; then
+      rules+="
+### Org/Team Review Rules (from .cursor/rules/)
+${org_rules}"
+      found_any=true
+    fi
+    log INFO "Review rules: ${included_count} loaded, ${skipped_count} skipped (glob mismatch)"
+  fi
+
+  if [ "$found_any" = false ]; then
+    log INFO "No repo review rules found (.cursor/BUGBOT.md or .cursor/rules/**/*.mdc)"
+  fi
+
+  echo "$rules"
+}
+
+phase_fresh_review() {
+  local changed_files
+  changed_files="$(get_changed_files)"
+
+  if [ -z "$changed_files" ]; then
+    log WARN "No changed files detected for review"
+    return 0
+  fi
+
+  local context
+  context=$(_build_context_pack "fresh_review")
+
+  local repo_review_rules
+  repo_review_rules=$(_load_repo_review_rules "$changed_files")
+
+  # Fresh context — the reviewer has never seen this code and evaluates it cold.
+  # Context pack deliberately excludes plan_intent to avoid anchoring bias.
+  run_claude_fresh "${context}
+
+---
+
+You are reviewing code changes in the ${PROJECT_NAME} project. You did NOT write this code. Evaluate it objectively.
+
+IMPORTANT: Tests have already passed in the test_fix phase. Do NOT re-run tests (mix test, npm test, etc.). Only review the code and fix source files. If you make changes that could break tests, note what should be re-tested but do not run them yourself.
+
+${FRESH_REVIEW_PREAMBLE:+${FRESH_REVIEW_PREAMBLE}
+
+}${repo_review_rules:+${repo_review_rules}
+
+}These files were changed:
+${changed_files}
+
+Review each changed file for:
+
+${FRESH_REVIEW_EXTRAS:+${FRESH_REVIEW_EXTRAS}
+
+}1. **Correctness**
+   - Do the implementations match their test expectations?
+   - Are there edge cases not covered?
+   - Are error paths handled?
+
+2. **Code quality**
+   - Files over ${MAX_LOC} LOC?
+   - Unnecessary abstractions?
+   - Dead code or unused imports?
+   - Naming consistency with the rest of the codebase?
+   - **Single Responsibility** — does each changed file hold one cohesive responsibility? Red flags: a file mixes data access with business logic with formatting; a function has multiple 'reasons to change'; changes in this PR required editing more than one file to support the *same* new concern (violates principle 5). If a file conflates concerns, name them and propose a split along concern boundaries (not line-count boundaries).
+
+3. **Security**
+   - Hardcoded secrets?
+   - Injection risks in queries?
+   - Unvalidated user input?
+
+Output a review in this format:
+
+## Fresh-Context Review
+
+### Issues Found (fix required)
+- [file:line] description
+
+### Warnings (consider fixing)
+- [file:line] description
+
+### Approved
+- [list of files that pass review]
+
+If issues are found, fix them now."
+
+  # Extract review findings into state so downstream phases (especially final)
+  # can surface warnings, limitations, and follow-up items. This continues the
+  # fresh_review session, so Claude has full context of what it found.
+  _extract_review_findings
+
+  log OK "Fresh-context review complete"
+}
+
+phase_doc_update() {
+  local changed_files
+  changed_files="$(get_changed_files)"
+
+  if [ -z "$changed_files" ]; then
+    log WARN "No changed files detected — skipping doc update"
+    return 0
+  fi
+
+  local context
+  context=$(_build_context_pack "doc_update")
+
+  local doc_body
+  if [ -n "${DOC_UPDATE_CONTEXT:-}" ]; then
+    doc_body="$DOC_UPDATE_CONTEXT"
+  else
+    doc_body="Update any documentation that references the changed files. Fix stale file paths, type signatures, and status tables."
+  fi
+
+  run_claude_fresh "${context}
+
+---
+
+You have finished implementing and reviewing code changes. Now update documentation to reflect what changed.
+
+These files were modified in this session:
+${changed_files}
+
+${doc_body}"
+
+  # Extract which docs were updated so the final summary can report them.
+  _extract_doc_update_summary
+
+  log OK "Documentation update complete"
+}
+
+phase_final() {
+  local context
+  context=$(_build_context_pack "final")
+
+  run_claude_fresh "${context}
+
+---
+
+Summarise what was implemented in this session.
+Output:
+1. List of files created or modified
+2. Step-by-step instructions for manually testing the feature from a user's perspective
+3. Any known limitations or follow-up work needed"
+
+  # ─── Auto-commit ──────────────────────────────────────────────────────────
+  # Stage all files changed during this pipeline run and commit them.
+  # Skips if no git repo, no changes, or tests didn't pass.
+  if [ "$HAS_GIT" = true ]; then
+    local test_status
+    test_status=$(_state_get '.deterministic.test_results.final_status // "unknown"')
+    if [ "$test_status" != "pass" ]; then
+      log WARN "Skipping auto-commit: tests status is '${test_status}', not 'pass'"
+    else
+      cd "$PROJECT_ROOT"
+      local changed_files
+      changed_files=$(get_changed_files)
+      if [ -z "$changed_files" ]; then
+        log WARN "Skipping auto-commit: no changed files detected"
+      else
+        # Stage changed files, excluding auto_claude runtime artifacts and gitignored paths.
+        # Uses sed instead of grep -v to avoid exit 1 on no match (bash 3.2 errtrace).
+        # git check-ignore exits 0=ignored, 1=not-ignored, 128=error — we only want to
+        # stage files where it exits 1 (not ignored). Exit 128 (bad path, not in repo)
+        # must not propagate into the ERR trap, so we use a local var to capture it.
+        echo "$changed_files" | sed '/\.auto_claude/d; /\.claude\/plans\//d' | while IFS= read -r f; do
+          [ -n "$f" ] || continue
+          [ -f "$PROJECT_ROOT/$f" ] || continue
+          local _ci_rc=0
+          git check-ignore -q "$PROJECT_ROOT/$f" 2>/dev/null || _ci_rc=$?
+          # 0 = gitignored (skip), 1 = not ignored (stage it), 128 = error (skip safely)
+          [ "$_ci_rc" -eq 1 ] && git add "$PROJECT_ROOT/$f" || true
+        done
+
+        # Build commit message from state
+        local plan_intent impl_summary spec_basename branch_name
+        plan_intent=$(_state_get '.semantic.plan_intent // "Pipeline implementation"')
+        impl_summary=$(_state_get '.semantic.implementation_summary // empty')
+        spec_basename=$(basename "$SPEC_FILE" .md 2>/dev/null || echo "spec")
+        branch_name=$(git branch --show-current 2>/dev/null || echo "unknown")
+
+        # Truncate plan_intent to first sentence for the subject line
+        local subject
+        subject=$(echo "$plan_intent" | sed 's/\. .*//' | cut -c1-72)
+
+        local body=""
+        if [ -n "$impl_summary" ] && [ "$impl_summary" != "null" ]; then
+          body="$impl_summary"
+        fi
+
+        local commit_msg
+        if [ -n "$body" ]; then
+          commit_msg=$(printf '%s\n\n%s\n\nSpec: %s' \
+            "$subject" "$body" "$spec_basename")
+        else
+          commit_msg=$(printf '%s\n\nSpec: %s' \
+            "$subject" "$spec_basename")
+        fi
+
+        if git diff --cached --quiet 2>/dev/null; then
+          log WARN "Skipping auto-commit: nothing staged after filtering"
+        else
+          if git commit -m "$commit_msg" --no-verify 2>&1 | tee -a "$LOG_FILE"; then
+            local new_sha
+            new_sha=$(git rev-parse --short HEAD 2>/dev/null)
+            log OK "Committed: ${new_sha} on branch ${branch_name}"
+          else
+            log WARN "git commit failed — changes remain staged but uncommitted"
+          fi
+        fi
+      fi
+    fi
+  fi
+
+  log OK "Pipeline complete"
+}
+
+# ─── Source Project Config ───────────────────────────────────────────────────
+
+CONF_FILE="${PROJECT_ROOT}/.auto_claude.conf"
+if [ -f "$CONF_FILE" ]; then
+  # shellcheck source=/dev/null
+  source "$CONF_FILE"
+else
+  echo "ERROR: No .auto_claude.conf found in ${PROJECT_ROOT}" >&2
+  echo "Create one with at least one test_suite_*() function." >&2
+  exit 1
+fi
+
+# ─── Artifact Detection ───────────────────────────────────────────────────────
+_detect_artifacts
+
+# ─── Opinionated Mode Resolution ────────────────────────────────────────────
+# CLI flag takes precedence over conf. If neither set, defaults to false.
+#
+# OFF: standards injected as advisory observations — Claude notes what it would
+#      have applied and why, but does not enforce them. You see the delta.
+# ON:  standards injected as requirements — Claude applies them, not suggests.
+#
+# Think of it as warning mode vs error mode. Same rules, different enforcement.
+
+[ "$_CLI_OPINIONATED" = true ] && OPINIONATED=true
+
+# ─── Vacuousness Gate Resolution (CAP-VG-001) ───────────────────────────────
+# CLI flags override .auto_claude.conf. Spec frontmatter `rigorous: true`
+# acts equivalently to --rigorous so high-stakes specs auto-elevate.
+[ "$_CLI_RIGOROUS" = true ] && RIGOROUS=1
+[ "$_CLI_SKIP_VACUOUSNESS" = true ] && SKIP_VACUOUSNESS_GATE=1
+[ "$_CLI_AUTO_REWRITE_VACUOUS" = true ] && AUTO_REWRITE_VACUOUS=1
+[ -n "$_CLI_VACUOUSNESS_FORMAT" ] && VACUOUSNESS_FORMAT="$_CLI_VACUOUSNESS_FORMAT"
+[ "$_CLI_VACUOUSNESS_ONLY" = true ] && VACUOUSNESS_ONLY=1
+
+# Spec frontmatter parse: `rigorous: true` between leading --- markers.
+if [ -n "${SPEC_FILE:-}" ] && [ -f "$SPEC_FILE" ]; then
+  if awk '/^---$/{f=!f; next} f && /^rigorous:/{print}' "$SPEC_FILE" 2>/dev/null \
+       | grep -qiE 'rigorous:[[:space:]]*true'; then
+    RIGOROUS=1
+    log INFO "Spec frontmatter declares rigorous: true — enabling vacuousness Pass 2"
+  fi
+fi
+export RIGOROUS SKIP_VACUOUSNESS_GATE AUTO_REWRITE_VACUOUS VACUOUSNESS_FORMAT VACUOUSNESS_ONLY
+
+# The five principles — shared between both modes, framing differs.
+_OPINIONATED_PRINCIPLES='''1. **Discriminated unions over optional fields** — when a type has distinct
+   states, use tagged unions so each variant carries exactly the fields it needs.
+   Make impossible states impossible at compile time.
+
+2. **Ports and adapters at natural seams** — where the code crosses a boundary
+   (external service, CLI tool, config system, **database**), define a port
+   (interface/function convention) and keep adapters separate. The core should
+   not know which adapter is wired in. For database access specifically: route
+   all queries through repository functions named after the entity
+   (e.g. \`getCompanyById\`, \`listUserGoals\`). Direct ORM calls from pages,
+   components, or services are red flags — they scatter query shapes across the
+   codebase and make schema evolution an archaeological dig.
+
+3. **Prefer simpler by default** — when two approaches are valid, default to the
+   less complex one. Add abstraction only when the simpler option demonstrably
+   cannot serve the need.
+
+4. **Defer to existing patterns** — examine the codebase first. Follow existing
+   patterns unless the requirement genuinely cannot be served by them.
+
+5. **Isolate variant handling at a single boundary** — when a route needs to
+   serve a new variant (unauth access, beta role, flag-gated flow), concentrate
+   the branching at ONE entry point (middleware, a route group, or a top-level
+   guard). Do not thread `if (variant)` conditionals through shared layouts,
+   components, or utilities that were built around the default case. Red flags:
+   the same PR adds a conditional for the new case in more than one file, a
+   shared component is conditionally bypassed, or a comment explains why the
+   normal pattern is being broken.'''
+
+# ─── Business-Domain Framing — always on ──────────────────────────────────
+# Applied to plan, review, and fresh_review regardless of opinionated mode.
+# Keeps the output oriented to the business reason first, mechanism second.
+# Engineers and systems age well when the code reflects the domain; the habit
+# of domain-first explanation is rare *structurally*, so we enforce it here.
+_DOMAIN_FRAMING_FRAGMENT='''## Framing — Business-Domain First
+
+Adopt the posture of a **forward-deployed business analyst / developer**:
+embedded with the business, not sitting outside it. Your first job is to make
+the business reason crisp; your second is to map it to the code.
+
+Apply this framing throughout the output:
+
+- **Plans** — lead with a short "Business context" section: the domain this
+  change sits in, the broader initiative, where this specific work fits, and
+  the acceptance criteria phrased in business terms. Only then drill into the
+  deliverables.
+- **Reviews** — first-pass question: *does this reflect the domain, or is it
+  working against it?* Flag domain misalignment as a named finding alongside
+  technical issues.
+- **Explanations** — domain frame before mechanism. "Why does X exist?" is
+  answered first in ownership / authorization / billing / multi-tenancy / UX
+  terms, then with code references.
+- **Docs** — capture the why, not just the what. Implementations rot but
+  principles do not; a well-framed domain explanation stays accurate for
+  years even as code evolves.
+
+A plan or review that does not lead with the business domain is evidence the
+posture has slipped — rewrite with the frame up front.'''
+
+# Inject into plan + review phases, always (independent of opinionated mode).
+PLAN_CONTEXT="${_DOMAIN_FRAMING_FRAGMENT}${PLAN_CONTEXT:+
+
+${PLAN_CONTEXT}}"
+REVIEW_EXTRAS="${_DOMAIN_FRAMING_FRAGMENT}${REVIEW_EXTRAS:+
+
+${REVIEW_EXTRAS}}"
+FRESH_REVIEW_PREAMBLE="${_DOMAIN_FRAMING_FRAGMENT}${FRESH_REVIEW_PREAMBLE:+
+
+${FRESH_REVIEW_PREAMBLE}}"
+
+if [ "$OPINIONATED" = true ]; then
+  _OPINIONATED_FRAGMENT="## Architectural Standards (enforced)
+
+The following principles are requirements for this run. Examine existing codebase
+patterns first and defer to them — but where they conflict with these standards,
+apply the standards and note the departure.
+
+${_OPINIONATED_PRINCIPLES}"
+
+  # Prepend to any project-defined values so conf can still extend them
+  PLAN_CONTEXT="${_OPINIONATED_FRAGMENT}${PLAN_CONTEXT:+
+
+${PLAN_CONTEXT}}"
+  REVIEW_EXTRAS="${_OPINIONATED_FRAGMENT}${REVIEW_EXTRAS:+
+
+${REVIEW_EXTRAS}}"
+  FRESH_REVIEW_PREAMBLE="${_OPINIONATED_FRAGMENT}${FRESH_REVIEW_PREAMBLE:+
+
+${FRESH_REVIEW_PREAMBLE}}"
+  log INFO "Opinionated mode: ON — architectural standards enforced in phase prompts"
+else
+  _OPINIONATED_FRAGMENT="## Architectural Observations (advisory)
+
+You are NOT required to apply the following principles. However, where you notice
+opportunities or violations, surface them as named observations in your review
+output — labelled as advisory, not blocking. This gives the engineer visibility
+into what opinionated mode would have enforced.
+
+${_OPINIONATED_PRINCIPLES}"
+
+  # Advisory mode — inject into review phases only, not plan/implement
+  REVIEW_EXTRAS="${_OPINIONATED_FRAGMENT}${REVIEW_EXTRAS:+
+
+${REVIEW_EXTRAS}}"
+  FRESH_REVIEW_PREAMBLE="${_OPINIONATED_FRAGMENT}${FRESH_REVIEW_PREAMBLE:+
+
+${FRESH_REVIEW_PREAMBLE}}"
+  log INFO "Opinionated mode: OFF — architectural standards surfaced as advisory observations in review phases"
+fi
+
+
+# ─── Spec-Level Suite Override ────────────────────────────────────────────
+# A spec can declare which test suites to run via a header comment:
+#   # auto_claude: test_suites=build,lint
+# When present, only those suites are used (others are unset).
+# This lets a spec override the project's default suites without
+# editing .auto_claude.conf.
+
+_spec_suite_override=""
+if [ -f "$SPEC_FILE" ]; then
+  _spec_suite_override=$(grep -m1 '^# auto_claude: test_suites=' "$SPEC_FILE" 2>/dev/null || true)
+  if [ -n "$_spec_suite_override" ]; then
+    _spec_suite_override="${_spec_suite_override#\# auto_claude: test_suites=}"
+    _spec_suite_override="${_spec_suite_override//[[:space:]]/}"
+  fi
+fi
+
+if [ -n "$_spec_suite_override" ]; then
+  log INFO "Spec overrides test suites: ${_spec_suite_override}"
+  # Unset all test_suite_* functions not in the override list
+  IFS=',' read -ra _wanted <<< "$_spec_suite_override"
+  for _existing in $(_discover_test_suites); do
+    _keep=false
+    for _w in "${_wanted[@]}"; do
+      if [ "$_existing" = "test_suite_${_w}" ]; then _keep=true; break; fi
+    done
+    if [ "$_keep" = false ]; then
+      log INFO "Unsetting suite: ${_existing#test_suite_} (not in spec override)"
+      unset -f "$_existing"
+    fi
+  done
+  unset _wanted _existing _w _keep
+fi
+unset _spec_suite_override
+
+# ─── Validate Test Suites ───────────────────────────────────────────────────
+
+_startup_suites=$(_discover_test_suites)
+if [ -z "$_startup_suites" ]; then
+  echo "ERROR: No test_suite_*() functions found in ${CONF_FILE}" >&2
+  echo "Define at least one, e.g.:" >&2
+  echo '  test_suite_jest() { npm test 2>&1 | tee -a "$LOG_FILE"; return ${PIPESTATUS[0]}; }' >&2
+  exit 1
+fi
+
+log INFO "Discovered test suites:"
+for _s in $_startup_suites; do
+  log INFO "  - ${_s#test_suite_}"
+done
+unset _startup_suites _s
+
+# ─── Discover CI Checks ──────────────────────────────────────────────────────
+
+_auto_discover_ci_checks
+
+_startup_ci_checks=$(_discover_ci_checks)
+if [ -n "$_startup_ci_checks" ]; then
+  log INFO "Discovered CI checks:"
+  for _c in $_startup_ci_checks; do
+    _ci_name="${_c#ci_check_}"
+    _ci_strat="Claude-fixable"
+    _has_ci_fix "$_ci_name" && _ci_strat="auto-fixable"
+    log INFO "  - ${_ci_name} (${_ci_strat})"
+  done
+else
+  log INFO "No CI checks configured — ci_checks phase will be skipped"
+fi
+unset _startup_ci_checks _c _ci_name _ci_strat
+
+# ─── Main ────────────────────────────────────────────────────────────────────
+
+main() {
+  local start_phase=1
+
+  # --only: revive a prior completed run so the target phase can re-execute
+  # with session continuity from adjacent authoring phases. Flipping run.status
+  # back to "running" lets the existing resume logic below hydrate
+  # RESUME_SESSION_ID from state; resetting the target's status lets the loop
+  # actually execute it.
+  if [ -n "$_CLI_ONLY_PHASE" ] && [ -f "$STATE_FILE" ]; then
+    local _prior_status
+    _prior_status=$(_state_get '.run.status')
+    if [ "$_prior_status" = "completed" ]; then
+      log INFO "--only: reviving prior run to re-execute '${_CLI_ONLY_PHASE}'"
+      _jq_update '.run.status = "running"'
+      _jq_update --arg p "$_CLI_ONLY_PHASE" \
+        '.phases[$p] = ((.phases[$p] // {}) + {status: "", completed_at: null})'
+    fi
+    unset _prior_status
+  fi
+
+  # Check for existing state file from a crashed run
+  if [ -f "$STATE_FILE" ]; then
+    local run_status
+    run_status=$(_state_get '.run.status')
+
+    if [ "$run_status" = "running" ]; then
+      # Check if the spec file changed since the interrupted run
+      local saved_spec
+      saved_spec=$(_state_get '.run.spec_file // empty')
+      if [ -n "$saved_spec" ] && [ "$saved_spec" != "$SPEC_FILE" ]; then
+        log WARN "State file is from a different spec: $(basename "$saved_spec")"
+        log WARN "Current spec: $(basename "$SPEC_FILE")"
+        log INFO "Starting fresh (spec mismatch)"
+        rm -f "$STATE_FILE"
+      else
+        log WARN "Found interrupted pipeline state"
+      fi
+    fi
+
+    # Re-check after possible cleanup above
+    if [ -f "$STATE_FILE" ] && [ "$(_state_get '.run.status')" = "running" ]; then
+
+      # Restore baseline commit from state
+      BASELINE_COMMIT=$(_state_get '.run.baseline_commit')
+      if [ -n "$BASELINE_COMMIT" ] && [ "$BASELINE_COMMIT" != "null" ]; then
+        log INFO "Baseline commit: ${BASELINE_COMMIT:0:12}..."
+      fi
+
+      # Find last completed phase and compute start_phase
+      local phase_idx=0
+      for phase_name in "${PHASES[@]}"; do
+        phase_idx=$((phase_idx + 1))
+        local pstatus
+        pstatus=$(_state_get ".phases.\"${phase_name}\".status // empty")
+        if [ "$pstatus" = "completed" ]; then
+          start_phase=$((phase_idx + 1))
+          # Track seam crossing
+          if [ "$phase_name" = "$SEAM_AFTER" ]; then
+            _PAST_SEAM=true
+          fi
+        fi
+      done
+
+      # Get session ID from the last recorded phase for resume
+      local last_session
+      last_session=$(_state_get '[.phases | to_entries[] | select(.value.session_id != "" and .value.session_id != null)] | last.value.session_id // empty')
+      if [ -n "$last_session" ] && [ "$last_session" != "null" ]; then
+        RESUME_SESSION_ID="$last_session"
+        log INFO "Resumable session: ${last_session:0:12}..."
+      fi
+
+      log INFO "Resuming from phase ${start_phase}"
+    else
+      # Previous run completed — start fresh
+      log INFO "Previous run completed. Starting fresh."
+      rm -f "$STATE_FILE"
+    fi
+  fi
+
+  # Fresh run — initialize state and baseline
+  if [ ! -f "$STATE_FILE" ]; then
+    if [ "$HAS_GIT" = true ]; then
+      BASELINE_COMMIT="$(git rev-parse HEAD 2>/dev/null)" || true
+      # Snapshot untracked files so we can subtract them later
+      git -C "$PROJECT_ROOT" ls-files --others --exclude-standard 2>/dev/null | sort > "$BASELINE_FILE"
+      log INFO "Baseline snapshot: commit ${BASELINE_COMMIT:0:12}..., $(wc -l < "$BASELINE_FILE" | tr -d ' ') untracked files"
+    fi
+    _init_state
+  fi
+
+  _load_ownership_manifest
+
+  # --only handling: expand into --skip of other phases, force start_phase to
+  # the target, and (for post-seam quality phases) clear any inherited resume
+  # session so fresh-by-design phases like fresh_review stay unbiased.
+  if [ -n "$_CLI_ONLY_PHASE" ]; then
+    if [ -n "$_CLI_SKIP_PHASES" ]; then
+      log ERROR "--only and --skip cannot be combined"
+      exit 1
+    fi
+    local _target_idx=0 _seam_idx=0 _idx=0
+    for _p in "${PHASES[@]}"; do
+      _idx=$((_idx + 1))
+      [ "$_p" = "$_CLI_ONLY_PHASE" ] && _target_idx=$_idx
+      [ "$_p" = "$SEAM_AFTER" ] && _seam_idx=$_idx
+    done
+    if [ "$_target_idx" -eq 0 ]; then
+      log ERROR "Unknown phase in --only: $_CLI_ONLY_PHASE (valid: ${PHASES[*]})"
+      exit 1
+    fi
+    # Expand into --skip for every non-target phase
+    for _p in "${PHASES[@]}"; do
+      if [ "$_p" != "$_CLI_ONLY_PHASE" ]; then
+        _CLI_SKIP_PHASES="${_CLI_SKIP_PHASES:+${_CLI_SKIP_PHASES},}${_p}"
+      fi
+    done
+    # Force the loop to reach the target regardless of prior resume computation
+    start_phase=$_target_idx
+    # Quality-block phases are fresh by design — clear any authoring session id
+    if [ "$_target_idx" -gt "$_seam_idx" ] && [ -n "$RESUME_SESSION_ID" ]; then
+      log INFO "--only: clearing resume session ('${_CLI_ONLY_PHASE}' is a quality phase — starts fresh)"
+      RESUME_SESSION_ID=""
+    fi
+    log INFO "Running only phase '${_CLI_ONLY_PHASE}' (all others will be skipped)"
+    unset _p _idx _target_idx _seam_idx
+  fi
+
+  # Apply --skip flags: mark requested phases as completed so the loop skips them
+  if [ -n "$_CLI_SKIP_PHASES" ]; then
+    IFS=',' read -ra _skip_arr <<< "$_CLI_SKIP_PHASES"
+    for _sp in "${_skip_arr[@]}"; do
+      # Validate phase name
+      local _found=false
+      for _p in "${PHASES[@]}"; do
+        if [ "$_p" = "$_sp" ]; then _found=true; break; fi
+      done
+      if [ "$_found" = false ]; then
+        log ERROR "Unknown phase in --skip: $_sp (valid: ${PHASES[*]})"
+        exit 1
+      fi
+      _update_phase_status "$_sp" "completed"
+      log INFO "Phase '${_sp}' marked as skipped (--skip)"
+    done
+    unset _skip_arr _sp _p _found
+  fi
+
+  # ── Vacuousness-only input wiring ──
+  # In --vacuousness-only mode the pipeline has not run plan/implement, so
+  # .deterministic.files_changed is empty. Populate it from --files (explicit
+  # list) or --diff (git ref) so the Pass 2 phases see the files to analyse.
+  if [ "${VACUOUSNESS_ONLY:-0}" = "1" ]; then
+    local _vac_files_json='[]'
+    if [ -n "${_CLI_VAC_FILES:-}" ]; then
+      _vac_files_json=$(printf '%s' "$_CLI_VAC_FILES" \
+        | tr ',' '\n' \
+        | sed '/^$/d' \
+        | jq -R . | jq -s '.' 2>/dev/null || echo '[]')
+    elif [ -n "${_CLI_VAC_DIFF:-}" ] && [ "$HAS_GIT" = true ]; then
+      # Validate the ref before passing it to git so a value like
+      # "--upload-pack=…" can't be misinterpreted as a flag, and an unknown
+      # ref doesn't silently produce an empty file list.
+      if git -C "$PROJECT_ROOT" rev-parse --verify --quiet "$_CLI_VAC_DIFF" >/dev/null 2>&1; then
+        _vac_files_json=$(git -C "$PROJECT_ROOT" diff --name-only "$_CLI_VAC_DIFF" -- 2>/dev/null \
+          | sed '/^$/d' \
+          | jq -R . | jq -s '.' 2>/dev/null || echo '[]')
+      else
+        log WARN "Vacuousness-only: --diff '${_CLI_VAC_DIFF}' is not a valid git ref — ignoring"
+      fi
+    fi
+    if [ "$_vac_files_json" != "[]" ]; then
+      _jq_update --argjson f "$_vac_files_json" \
+        '.deterministic.files_changed = $f | .deterministic.test_intent.files_added = ($f | map(select(test("(_test\\.|_test/|/test/|\\.test\\.|\\.spec\\.)"))))'
+      log INFO "Vacuousness-only: wired $(echo "$_vac_files_json" | jq 'length') file(s) into state"
+    fi
+    unset _vac_files_json
+  fi
+
+  log INFO "Starting auto_claude pipeline"
+  log INFO "Project: ${PROJECT_NAME}"
+  log INFO "Spec: ${SPEC_FILE}"
+  log INFO "Log: ${LOG_FILE}"
+  log INFO "State: ${STATE_FILE}"
+  log INFO "Max LOC: ${MAX_LOC}"
+  log INFO "Max test iterations: ${MAX_TEST_ITERATIONS}"
+  log INFO "Phases: ${PHASES[*]}"
+  log INFO "Seam after: ${SEAM_AFTER}"
+
+  local phase_idx=0
+  for phase_name in "${PHASES[@]}"; do
+    phase_idx=$((phase_idx + 1))
+
+    # Check if this phase was skipped (--skip flag or already completed)
+    local pstatus
+    pstatus=$(_state_get ".phases.\"${phase_name}\".status // empty")
+    if [ "$pstatus" = "completed" ] && [ "$start_phase" -le "$phase_idx" ]; then
+      log INFO "═══ Phase ${phase_idx}/${#PHASES[@]}: ${phase_name} (skipped) ═══"
+      if [ "$phase_name" = "$SEAM_AFTER" ]; then
+        _PAST_SEAM=true
+      fi
+      continue
+    fi
+
+    if [ "$start_phase" -le "$phase_idx" ]; then
+      CURRENT_PHASE_NAME="$phase_name"
+
+      # PATTERN-DEVIATION (P010): the canonical pattern is for each phase to
+      # short-circuit on its own toggle (`if [ "$TOGGLE" != "true" ]; ...`)
+      # and the dispatcher to stay agnostic. The vacuousness gate skip-policy
+      # is multi-toggle (SKIP_VACUOUSNESS_GATE, RIGOROUS, VACUOUSNESS_ONLY)
+      # AND inverse for the VACUOUSNESS_ONLY case (must skip every OTHER
+      # phase, which a per-phase gate cannot express). Centralising here
+      # keeps that policy in one place; phase functions remain oblivious.
+      # Vacuousness gate dispatcher policy (D5-001):
+      #   SKIP_VACUOUSNESS_GATE=1 → skip all three vacuousness phases.
+      #   RIGOROUS!=1            → skip Pass 2 phases (Pass 1 still runs).
+      # In --vacuousness-only mode, only vacuousness phases run; others skip.
+      local _skip_phase=false
+      case "$phase_name" in
+        vacuousness_pass_1)
+          [ "${SKIP_VACUOUSNESS_GATE:-0}" = "1" ] && _skip_phase=true
+          ;;
+        vacuousness_pass_2_semantic|vacuousness_pass_2_coverage)
+          [ "${SKIP_VACUOUSNESS_GATE:-0}" = "1" ] && _skip_phase=true
+          [ "${RIGOROUS:-0}" != "1" ] && _skip_phase=true
+          ;;
+        *)
+          [ "${VACUOUSNESS_ONLY:-0}" = "1" ] && _skip_phase=true
+          ;;
+      esac
+
+      if [ "$_skip_phase" = true ]; then
+        log INFO "═══ Phase ${phase_idx}/${#PHASES[@]}: ${phase_name} (skipped by gate policy) ═══"
+        _update_phase_status "$phase_name" "completed"
+        if [ "$phase_name" = "$SEAM_AFTER" ]; then
+          _PAST_SEAM=true
+        fi
+        continue
+      fi
+
+      log INFO "═══ Phase ${phase_idx}/${#PHASES[@]}: ${phase_name} ═══"
+
+      _update_phase_status "$phase_name" "in_progress"
+
+      "phase_${phase_name}"
+
+      _update_phase_status "$phase_name" "completed"
+      _update_deterministic_state
+
+      # Run extraction at the authoring/quality seam (once)
+      if [ "$phase_name" = "$SEAM_AFTER" ] && [ "$_PAST_SEAM" = false ]; then
+        _extract_authoring_summary
+        _audit_test_deletions
+        _PAST_SEAM=true
+      fi
+
+      # If we just crossed the seam via skip (resume case) but extraction never ran,
+      # run it now before the first quality phase executes.
+      if [ "$_PAST_SEAM" = true ] && [ "$phase_name" != "$SEAM_AFTER" ]; then
+        local _intent_extracted
+        _intent_extracted=$(_state_get '.semantic.plan_intent // empty')
+        if [ -z "$_intent_extracted" ]; then
+          log INFO "Seam extraction missing (interrupted resume) — running now"
+          _extract_authoring_summary
+          _audit_test_deletions
+        fi
+      fi
+
+      # Track completed quality phases in state for downstream context packs
+      if [ "$_PAST_SEAM" = true ] && [ "$phase_name" != "$SEAM_AFTER" ]; then
+        _jq_update --arg p "$phase_name" \
+          '.semantic.completed_quality_phases += [$p]'
+      fi
+    fi
+  done
+
+  # Mark run as completed, clean up transient files
+  _jq_update '.run.status = "completed"'
+  rm -f "$BASELINE_FILE"
+
+  # In --vacuousness-only mode with --vacuousness-format json, the skill
+  # consumes a single combined JSON document on stdout. Emit it from the
+  # per-phase artefacts (each pass writes its own; missing ones default to
+  # empty objects so the schema stays predictable for downstream parsers).
+  if [ "${VACUOUSNESS_ONLY:-0}" = "1" ] && [ "${VACUOUSNESS_FORMAT:-human}" = "json" ]; then
+    local _p1_path="${EXPLAIN_DIR}/vacuousness_pass_1.json"
+    local _p2s_path="${EXPLAIN_DIR}/vacuousness_pass_2_semantic.json"
+    local _p2c_path="${EXPLAIN_DIR}/vacuousness_pass_2_coverage.json"
+    jq -n \
+      --argjson p1  "$([ -f "$_p1_path" ]  && cat "$_p1_path"  || echo '{}')" \
+      --argjson p2s "$([ -f "$_p2s_path" ] && cat "$_p2s_path" || echo '{}')" \
+      --argjson p2c "$([ -f "$_p2c_path" ] && cat "$_p2c_path" || echo '{}')" \
+      '{pass_1: $p1, pass_2_semantic: $p2s, pass_2_coverage: $p2c}'
+  fi
+
+  log OK "═══ All ${#PHASES[@]} phases complete ═══"
+  log INFO "State: jq . ${STATE_FILE}"
+}
+
+_acquire_lock
+main "$@"
